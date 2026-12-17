@@ -23,8 +23,12 @@ Use `--offline` only when the local Cargo cache already contains the locked depe
   provider/model calls or prompts that ask the model to execute them.
 - The model never gets repository write tokens or secrets. Side effects such as comments, draft PRs
   and checks belong in the workflow/API layer; defuse `@-mentions` before posting model text.
+  `GhCli<ReadOnly>` implements only `GitHubReader`; `GhCli<ReadWrite>` is for separate write-token
+  jobs that do not invoke models. Keep GitHub CLI commands argv-based, never shell-interpolated.
 - Editing agents must stay inside `edit_policy`; report-only agents must leave the workspace
   untouched. The engine requires a clean committed checkout and resets failed attempts to `HEAD`.
+  Prefer isolated worktrees (`--worktree-root` outside the repository) for CLI/CI runs; exported
+  patches are the handoff artifact for the write job.
 - Telemetry (`metrics.jsonl`) must contain only ids, classes, counts and timings. Never write
   prompts, issue text, model output or repository contents into telemetry.
 - Every configured task kind needs a prompt that includes the shared guardrails and a verification

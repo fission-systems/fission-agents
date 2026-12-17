@@ -29,6 +29,8 @@ pub enum AgentError {
     PromptNotFound(String),
     #[error("verification error: {0}")]
     Verification(String),
+    #[error("GitHub error: {0}")]
+    GitHub(String),
 }
 
 pub type Result<T> = std::result::Result<T, AgentError>;

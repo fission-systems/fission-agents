@@ -32,7 +32,8 @@
 | `providers` | Provider trait, OpenCode JSON-event adapter, plain local-command adapter, bounded command runner | `ModelProvider`, `ProviderRegistry`, `OpencodeProvider`, `LocalProvider` |
 | `integrations::verification` | Runs verification profiles with deadlines, fail-fast, required/optional checks and bounded diagnostics | `run_verification`, `CheckResult`, `VerificationReport` |
 | `integrations::workspace` | Clean-checkout guard, staged diff summary, glob-based edit policy checks, reset | `ensure_clean_checkout`, `inspect_changes`, `check_edit_policy`, `reset_to_head` |
-| `integrations::github` | Pure helpers for GitHub target parsing, mention defusing, comment args and report Markdown | `GitHubTarget`, `defuse_mentions`, `render_report_markdown` |
+| `integrations::worktree` | Detached per-task worktrees, base SHA tracking, staged patch export, cleanup/keep | `WorktreeManager`, `Worktree`, `sanitize_task_id` |
+| `integrations::github` | `gh` CLI adapter with compile-time read/write access split, plus pure target, mention-defusing, comment-args and report-Markdown helpers | `GhCli<ReadOnly>`, `GhCli<ReadWrite>`, `GitHubReader`, `GitHubWriter`, `PullRequest`, `Issue`, `GitHubTarget`, `defuse_mentions`, `render_report_markdown` |
 
 ## Execution flow
 
@@ -73,7 +74,12 @@
 6. On any non-successful end, if the workspace changed it is reset to `HEAD`. On accepted editing
    tasks, the staged change remains for the workflow to turn into a draft PR; the engine does not
    push or open PRs itself.
-7. Return a `TaskReport` with outcome, final model, attempts, check results and an error message.
+7. The CLI can wrap the engine in an isolated detached worktree (`--worktree-root DIR --base REF`)
+   created under a root outside the repository. The source checkout is untouched (even if dirty),
+   accepted staged edits are exported to `<state-dir>/patches/<task-id>.patch`, and the worktree is
+   removed automatically unless `--keep-worktree` is set. Direct `--repo` runs still require a clean
+   checkout.
+8. Return a `TaskReport` with outcome, final model, attempts, check results and an error message.
    The caller persists router state and appends `report.metrics()` to telemetry.
 
 ## Failure classes and exit codes
@@ -116,20 +122,29 @@ a compare-and-swap/GitHub-backed store, which is the next roadmap step.
   `core::prompts` (or run with `--prompt-root` pointing at the files).
 - **New verifier:** add a `verification_profiles` entry with argv-based checks; no engine change is
   required. Keep diagnostics concise enough for the existing 6,000-character prompt bound.
-- **GitHub side effects:** keep credentials and write operations in the workflow/API layer, using
-  the pure helpers in `integrations::github` for comment argument construction, mention defusing
-  and Markdown rendering.
+- **GitHub access:** `GhCli<ReadOnly>` implements only `GitHubReader`; `GhCli<ReadWrite>` adds
+  `GitHubWriter` for comment posting and draft-PR creation. Workflow jobs using a read-only token
+  never construct a write client, and write-token jobs do not invoke models. Comment bodies and PR
+  titles/bodies pass through `defuse_mentions` before `gh` is called. A compile-fail doctest guards
+  that a read-only client cannot call a write method.
+- **Isolated worktrees:** use `WorktreeManager::create(task_id, base)` for per-task checkouts;
+  drop removes an unkept worktree, `remove()` prunes metadata, `keep()` disarms cleanup, and
+  `staged_patch()` exports accepted edits. Worktree roots must be outside the repository.
 
 ## Testing strategy
 
 - Unit tests next to each module cover policy validation, budget exhaustion paths, queue
   transitions/leases/caps, router rotation/cooldowns/windows, OpenCode event parsing and failure
   classification, telemetry aggregation, prompt assembly/truncation, verification profiles, edit
-  policy globs and workspace reset.
+  policy globs, workspace reset, isolated worktree lifecycle/cleanup/patch export, and the GitHub
+  adapter against a fake `gh` executable (read operations, mention-defused comment/draft-PR
+  creation, failures, invalid JSON, plus a compile-fail doctest for read-only clients).
 - `tests/engine.rs` drives the full engine with a scripted fake provider and real temporary git
   repositories: failover on rate limits, repair rounds with diagnostics, repair exhaustion
   handover, no-change and policy-violation handling, report-only protection, invocation and
   LLM-request budget exhaustion, cooled-down pools and dirty-checkout rejection.
 - `tests/cli.rs` exercises the compiled binary end to end with a temporary config, fake provider
   command, queue state and metrics: validate/list/route, enqueue idempotency, tick dry-run and real
-  tick, report rendering, report-only run and failure exit-code mapping.
+  tick, report rendering, report-only run and failure exit-code mapping, isolated worktree run with
+  patch export and keep/cleanup behavior, and GitHub view/comment/draft-PR commands through a fake
+  `gh` on `PATH`.

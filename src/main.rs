@@ -15,6 +15,10 @@ use fission_agents::core::task::{Task, TaskKind};
 use fission_agents::core::telemetry::{self, Outcome};
 use fission_agents::core::time::{Clock, SystemClock};
 use fission_agents::error::{AgentError, Result};
+use fission_agents::integrations::github::{
+    DraftPullRequest, GhCli, GitHubReader, GitHubTarget, GitHubWriter,
+};
+use fission_agents::integrations::worktree::{WorktreeManager, sanitize_task_id};
 use fission_agents::providers::ProviderRegistry;
 
 #[derive(Parser)]
@@ -96,6 +100,8 @@ enum Command {
         task: TaskArgs,
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        #[command(flatten)]
+        worktree: WorktreeArgs,
     },
     /// Reserve one queued task, execute it and record its outcome.
     Tick {
@@ -106,12 +112,74 @@ enum Command {
         /// Show the task that would be reserved without changing state.
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        worktree: WorktreeArgs,
     },
     /// Summarise telemetry as a Markdown table.
     Report {
         #[arg(long)]
         json: bool,
     },
+    /// Read pull requests/issues and post comments or draft PRs via the GitHub adapter.
+    #[command(name = "github")]
+    GitHub {
+        #[command(subcommand)]
+        command: GitHubCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GitHubCommand {
+    /// Read a pull request (uses a read-only client; set `GH_TOKEN` to a read-only token).
+    ViewPr {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        number: u64,
+    },
+    /// Read an issue (uses a read-only client; set `GH_TOKEN` to a read-only token).
+    ViewIssue {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        number: u64,
+    },
+    /// Post a comment (write client; use only in a separate write-token job).
+    PostComment {
+        #[arg(long)]
+        repo: String,
+        /// Target such as `pr:123` or `issue:45`.
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        body_file: PathBuf,
+    },
+    /// Open a draft pull request from an existing branch (write client; separate write job).
+    CreateDraftPr {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        body_file: PathBuf,
+        #[arg(long)]
+        head: String,
+        #[arg(long)]
+        base: String,
+    },
+}
+
+#[derive(Args, Clone)]
+struct WorktreeArgs {
+    /// Create an isolated detached worktree under DIR instead of running in --repo itself.
+    #[arg(long, value_name = "DIR")]
+    worktree_root: Option<PathBuf>,
+    /// Git commit-ish checked out for the isolated worktree.
+    #[arg(long, default_value = "HEAD")]
+    base: String,
+    /// Keep the isolated worktree after the run instead of removing it.
+    #[arg(long)]
+    keep_worktree: bool,
 }
 
 #[derive(Args)]
@@ -352,14 +420,11 @@ fn run(cli: Cli) -> Result<i32> {
             eprintln!("task `{id}` cancelled");
             Ok(0)
         }
-        Command::Run { task, repo } => {
+        Command::Run { task, repo, worktree } => {
             let task = build_task(task)?;
             let engine = build_engine(&config, prompt_root.as_deref())?;
-            let mut router_state = store.load_router()?;
             metrics_root(&store)?;
-            let result = engine.run_task(&task, &repo, &mut router_state, &clock);
-            let _ = store.save_router(&router_state);
-            let report = result?;
+            let report = execute_task(&engine, &store, &task, &repo, &worktree, &clock)?;
             record_report(&store, &report)?;
             print_report(&report)?;
             Ok(report.exit_code())
@@ -368,6 +433,7 @@ fn run(cli: Cli) -> Result<i32> {
             repo,
             worker,
             dry_run,
+            worktree,
         } => {
             let mut scheduler = store.load_scheduler()?;
             let now = clock.now();
@@ -396,9 +462,7 @@ fn run(cli: Cli) -> Result<i32> {
             };
             store.save_scheduler(&scheduler)?;
             let engine = build_engine(&config, prompt_root.as_deref())?;
-            let mut router_state = store.load_router()?;
-            let result = engine.run_task(&task, &repo, &mut router_state, &clock);
-            let _ = store.save_router(&router_state);
+            let result = execute_task(&engine, &store, &task, &repo, &worktree, &clock);
             let report = match result {
                 Ok(report) => report,
                 Err(error) => {
@@ -417,19 +481,136 @@ fn run(cli: Cli) -> Result<i32> {
             let records = telemetry::read_records(&store.metrics_path())?;
             let rows = telemetry::summarize(&records);
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&rows).map_err(|source| AgentError::Json {
-                        path: PathBuf::from("<stdout>"),
-                        source
-                    })?
-                );
+                println!("{}", pretty_json(&rows)?);
             } else {
                 print!("{}", telemetry::render_summary(&rows));
             }
             Ok(0)
         }
+        Command::GitHub { command } => match command {
+            GitHubCommand::ViewPr { repo, number } => {
+                let gh = GhCli::read_only();
+                let pr = gh.get_pull_request(&repo, number)?;
+                println!("{}", pretty_json(&pr)?);
+                Ok(0)
+            }
+            GitHubCommand::ViewIssue { repo, number } => {
+                let gh = GhCli::read_only();
+                let issue = gh.get_issue(&repo, number)?;
+                println!("{}", pretty_json(&issue)?);
+                Ok(0)
+            }
+            GitHubCommand::PostComment {
+                repo,
+                target,
+                body_file,
+            } => {
+                let target = GitHubTarget::parse(&target).ok_or_else(|| {
+                    AgentError::GitHub(format!("invalid target `{target}` (expected pr:N or issue:N)"))
+                })?;
+                let body = read_text_file(&body_file)?;
+                let gh = GhCli::read_write();
+                let url = gh.post_comment(&repo, target, &body)?;
+                println!("{}", pretty_json(&serde_json::json!({ "url": url }))?);
+                Ok(0)
+            }
+            GitHubCommand::CreateDraftPr {
+                repo,
+                title,
+                body_file,
+                head,
+                base,
+            } => {
+                let body = read_text_file(&body_file)?;
+                let gh = GhCli::read_write();
+                let created = gh.create_draft_pull_request(
+                    &repo,
+                    &DraftPullRequest {
+                        title,
+                        body,
+                        head,
+                        base,
+                    },
+                )?;
+                println!("{}", pretty_json(&created)?);
+                Ok(0)
+            }
+        },
     }
+}
+
+fn execute_task(
+    engine: &Engine<'_>,
+    store: &StateStore,
+    task: &Task,
+    repo: &Path,
+    worktree_args: &WorktreeArgs,
+    clock: &dyn Clock,
+) -> Result<TaskReport> {
+    let mut router_state = store.load_router()?;
+    match &worktree_args.worktree_root {
+        None => {
+            let result = engine.run_task(task, repo, &mut router_state, clock);
+            let _ = store.save_router(&router_state);
+            result
+        }
+        Some(root) => {
+            let manager = WorktreeManager::new(repo, root)?;
+            let worktree = manager.create(&task.id, &worktree_args.base)?;
+            eprintln!(
+                "worktree: {} (base {})",
+                worktree.path().display(),
+                worktree.base_sha()
+            );
+            let patch_path = store
+                .dir()
+                .join("patches")
+                .join(format!("{}.patch", sanitize_task_id(&task.id)));
+            if patch_path.exists() {
+                let _ = std::fs::remove_file(&patch_path);
+            }
+            let result = engine.run_task(task, worktree.path(), &mut router_state, clock);
+            let _ = store.save_router(&router_state);
+            let report = result?;
+            if report.outcome == Outcome::Completed {
+                let patch = worktree.staged_patch()?;
+                if !patch.is_empty() {
+                    if let Some(parent) = patch_path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|source| AgentError::Io {
+                            path: parent.to_path_buf(),
+                            source,
+                        })?;
+                    }
+                    std::fs::write(&patch_path, patch).map_err(|source| AgentError::Io {
+                        path: patch_path.clone(),
+                        source,
+                    })?;
+                    eprintln!("patch: {}", patch_path.display());
+                }
+            }
+            if worktree_args.keep_worktree {
+                let path = worktree.keep();
+                eprintln!("kept worktree: {}", path.display());
+            } else {
+                worktree.remove()?;
+            }
+            Ok(report)
+        }
+    }
+}
+
+fn read_text_file(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|source| AgentError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn pretty_json<T: serde::Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string_pretty(value).map_err(|source| AgentError::Json {
+        path: PathBuf::from("<stdout>"),
+        source,
+    })
 }
 
 fn load_config(path: Option<&Path>) -> Result<Config> {

@@ -63,14 +63,14 @@ impl DiffSummary {
     }
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Result<crate::providers::command::CommandOutput> {
+pub(crate) fn run_git(cwd: &Path, args: &[&str]) -> Result<crate::providers::command::CommandOutput> {
     let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     run_command("git", &owned, &BTreeMap::new(), cwd, None, 120)
         .map_err(|error| AgentError::Workspace(error.to_string()))
 }
 
-fn git_ok(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = git(cwd, args)?;
+pub(crate) fn run_git_ok(cwd: &Path, args: &[&str]) -> Result<String> {
+    let output = run_git(cwd, args)?;
     if !output.success {
         return Err(AgentError::Workspace(format!(
             "`git {}` failed: {}",
@@ -89,14 +89,14 @@ pub fn ensure_clean_checkout(cwd: &Path) -> Result<()> {
             cwd.display()
         )));
     }
-    let inside = git_ok(cwd, &["rev-parse", "--is-inside-work-tree"])?;
+    let inside = run_git_ok(cwd, &["rev-parse", "--is-inside-work-tree"])?;
     if inside.trim() != "true" {
         return Err(AgentError::Workspace(format!(
             "`{}` is not a git work tree",
             cwd.display()
         )));
     }
-    if !git(cwd, &["rev-parse", "--verify", "HEAD"])?.success {
+    if !run_git(cwd, &["rev-parse", "--verify", "HEAD"])?.success {
         return Err(AgentError::Workspace(format!(
             "`{}` has no HEAD commit to reset to",
             cwd.display()
@@ -113,15 +113,15 @@ pub fn ensure_clean_checkout(cwd: &Path) -> Result<()> {
 
 /// Whether the working tree has staged, unstaged or untracked changes.
 pub fn workspace_changed(cwd: &Path) -> Result<bool> {
-    let status = git_ok(cwd, &["status", "--porcelain", "--untracked-files=all"])?;
+    let status = run_git_ok(cwd, &["status", "--porcelain", "--untracked-files=all"])?;
     Ok(!status.trim().is_empty())
 }
 
 /// Stage all changes and summarise them. Staging makes untracked model-created files visible to
 /// the edit policy and makes resetting between models deterministic.
 pub fn inspect_changes(cwd: &Path) -> Result<DiffSummary> {
-    git_ok(cwd, &["add", "-A"])?;
-    let numstat = git_ok(cwd, &["diff", "--cached", "--numstat"])?;
+    run_git_ok(cwd, &["add", "-A"])?;
+    let numstat = run_git_ok(cwd, &["diff", "--cached", "--numstat"])?;
     let mut files = Vec::new();
     for line in numstat.lines().filter(|line| !line.trim().is_empty()) {
         let mut parts = line.splitn(3, '\t');
@@ -147,7 +147,7 @@ pub fn inspect_changes(cwd: &Path) -> Result<DiffSummary> {
             deleted: if binary { None } else { parsed_deleted },
         });
     }
-    let summary = git_ok(cwd, &["diff", "--cached", "--summary"])?;
+    let summary = run_git_ok(cwd, &["diff", "--cached", "--summary"])?;
     let summary_lines = summary
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -212,8 +212,8 @@ pub fn check_edit_policy(diff: &DiffSummary, policy: &EditPolicy) -> Vec<String>
 
 /// Restore the checkout to its clean HEAD state between models.
 pub fn reset_to_head(cwd: &Path) -> Result<()> {
-    git_ok(cwd, &["reset", "--hard", "HEAD"])?;
-    git_ok(cwd, &["clean", "-fd"])?;
+    run_git_ok(cwd, &["reset", "--hard", "HEAD"])?;
+    run_git_ok(cwd, &["clean", "-fd"])?;
     Ok(())
 }
 

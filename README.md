@@ -8,11 +8,13 @@ failover and rate-limit cooldowns, a persistent task queue, a deterministic veri
 and privacy-preserving telemetry. Agents differ by configuration and prompt, not by copy-pasted
 model-calling scripts.
 
-> **Status.** This is the foundation milestone. The engine, scheduler, model router, budgets,
-> verification runner, telemetry and all 18 agent prompts are implemented and tested. GitHub
-> API/PR integration, isolated per-task worktrees and Fission-specific verifier wiring are the
-> next integration steps (see [Roadmap](#roadmap)). Existing workflows in
-> `fission-systems/Fission` remain the production path until this crate is wired into them.
+> **Status.** The engine, scheduler, model router, budgets, verification runner, telemetry,
+> all 18 agent prompts, isolated per-task git worktrees and a least-privilege `gh` GitHub adapter
+> (separate read-only/read-write clients with compile-time write separation) are implemented and
+> tested. Remaining P0 work is migrating the existing Fission review/CI auto-fix workflows onto
+> this engine and wiring Fission-specific verifiers; a distributed GitHub-backed queue is P1 (see
+> [Roadmap](#roadmap)). Existing workflows in `fission-systems/Fission`, including `#2617`/`#2618`,
+> remain the production path until that migration is validated.
 
 ## Why one engine
 
@@ -71,7 +73,8 @@ fission-agents/
 │   │   └── time.rs                injectable clock and UTC date helpers
 │   ├── agents/mod.rs              registry over configured agents
 │   ├── providers/                 opencode and local/plain command providers
-│   ├── integrations/              verification layer, git workspace safety, GitHub helpers
+│   ├── integrations/              verification, workspace safety, isolated worktrees,
+│   │                              GitHub reader/writer adapter (+ pure helpers)
 │   ├── error.rs
 │   ├── lib.rs
 │   └── main.rs                    `fission-agents` CLI
@@ -130,12 +133,19 @@ cargo run -- enqueue \
 # Reserve one task, run the engine, persist state and telemetry, print a JSON report.
 cargo run -- tick --repo /path/to/Fission --worker gh-run-123
 
-# Or execute one task immediately without the queue.
-cargo run -- run --kind review --id review-42 --title "Review PR 42" \
-  --repo /path/to/Fission
+# Or execute one task immediately without the queue in an isolated worktree.
+cargo run -- run --kind ci_repair --id pr-42-ci --title "Fix the clippy failure" \
+  --repo /path/to/Fission --worktree-root /tmp/fission-worktrees
 
 cargo run -- report
 ```
+
+With `--worktree-root DIR`, `run` and `tick` create a detached worktree at `--base` (default
+`HEAD`), execute the task there, save accepted staged edits as
+`<state-dir>/patches/<task-id>.patch`, and remove the worktree unless `--keep-worktree` is passed.
+The source checkout is never modified and may even have uncommitted work; only the committed base
+is checked out. Without `--worktree-root`, the engine runs directly in `--repo` and therefore
+requires it to be clean.
 
 State defaults to `.fission-agents-state/` (`queue.json`, `router.json`, `metrics.jsonl`); pass
 `--state-dir DIR` in CI. `--config PATH` overrides the embedded config, and `--prompt-root DIR`
@@ -153,9 +163,13 @@ resolves prompt files from disk before falling back to the prompts compiled into
 | `reserve --worker W` | claim the next eligible task and print it as JSON |
 | `complete --id ID --outcome O` | record a terminal outcome manually |
 | `requeue --id ID` / `cancel --id ID` | operator recovery transitions |
-| `run ... --repo DIR` | execute one task immediately and print its JSON report |
-| `tick --repo DIR --worker W [--dry-run]` | reserve one task, run it, record outcome and telemetry |
+| `run ... --repo DIR [--worktree-root DIR] [--base REF] [--keep-worktree]` | execute one task immediately and print its JSON report |
+| `tick --repo DIR --worker W [--dry-run] [--worktree-root DIR] [--base REF] [--keep-worktree]` | reserve one task, run it, record outcome and telemetry |
 | `report [--json]` | daily/model Markdown or JSON usage summary from `metrics.jsonl` |
+| `github view-pr --repo R --number N` | read a PR via a read-only GitHub client |
+| `github view-issue --repo R --number N` | read an issue via a read-only GitHub client |
+| `github post-comment --repo R --target pr:N\|issue:N --body-file F` | post a mention-defused comment via a write client |
+| `github create-draft-pr --repo R --title T --body-file F --head B --base B` | open a draft PR from a branch via a write client |
 
 Exit codes: `0` success, `1` task failure/verification failure, `75` rate-limited (no model
 answered), `76` provider unavailable, `77` infrastructure failure, `78` budget exhausted. These
@@ -181,9 +195,12 @@ match the stop classes of Fission's existing free-model draft loop.
 
 ## Deterministic verification and safety
 
-1. **Clean baseline.** The engine requires a committed, clean git worktree before a provider is
-   called. That is what makes resetting failed model attempts safe; uncommitted human work is
-   rejected rather than touched. Use an isolated checkout/worktree per task in CI.
+1. **Clean baseline and isolation.** The engine requires a committed, clean git worktree before a
+   provider is called. That is what makes resetting failed model attempts safe; uncommitted human
+   work is rejected rather than touched. Prefer `--worktree-root DIR` so each task runs in a
+   detached worktree under a directory outside the repository, and accepted edits are exported as a
+   patch artifact while the source checkout stays untouched. The manager cleans worktrees on drop
+   or explicit remove and can keep one for inspection with `--keep-worktree`.
 2. **Single-edit policy.** After a model call, the engine stages changes and checks every path
    against the agent's `edit_policy` (`allowed_paths`, `forbidden_paths`, `max_files`,
    `max_changed_lines`, binary/mode/symlink rejection). Report-only agents must leave the tree
@@ -221,22 +238,47 @@ unknown keys, duplicate models, dangling providers/profiles and missing task kin
 `edit_policy` are globs where `*` matches any sequence including `/` and `?` matches one
 character.
 
+## GitHub adapter and access separation
+
+`src/integrations/github.rs` implements an adapter over the authenticated `gh` CLI with two
+type-level access modes:
+
+- `GhCli<ReadOnly>` (`GhCli::read_only()`) implements `GitHubReader` only:
+  `get_pull_request` and `get_issue`. `GhCli::read_only()` is a compile-fail doctest if someone
+  attempts to call a write method on it. The `github view-pr` / `github view-issue` commands use
+  this mode and expect `GH_TOKEN` to be a read-only token.
+- `GhCli<ReadWrite>` (`GhCli::read_write()`) also implements `GitHubWriter`: `post_comment`
+  (targeting `pr:N` or `issue:N`) and `create_draft_pull_request` (from an existing head branch).
+  Model-generated comment bodies, PR titles and PR bodies are mention-defused automatically before
+  being passed to `gh`. The `github post-comment` and `github create-draft-pr` commands use this
+  mode and must run in a separate write-token job with no model/provider invocation.
+
+The adapter never reads tokens into prompts and the engine never calls GitHub. A workflow keeps
+credentials and side effects in the workflow layer: jobs that invoke models receive at most a
+read-only token, a separate job with a write token applies the verified patch, pushes a branch and
+creates a draft PR or comment, and metrics artifacts are uploaded separately. Github-backed queue
+state and a compare-and-swap lease store remain P1 work.
+
 ## GitHub Actions integration sketch
 
-The CI workflow in this repository runs `fmt`, `clippy` and `test`. Once the GitHub adapter and
-isolated worktree step land, a maintenance workflow will call the same engine:
+The CI workflow in this repository runs `fmt`, `clippy` and `test`. Once the existing Fission
+workflows are migrated, a model job will run in a read-only context and an isolated worktree:
 
 ```yaml
 - run: |
     cargo run --locked --release -- \
       --state-dir "$RUNNER_TEMP/agent-state" \
-      tick --repo "$GITHUB_WORKSPACE" --worker "gh-${{ github.run_id }}"
+      tick --repo "$GITHUB_WORKSPACE" --worker "gh-${{ github.run_id }}" \
+      --worktree-root "$RUNNER_TEMP/worktrees"
+
+# A separate job with the write token consumes the verified patch and creates the draft PR.
+- run: |
+    gh pr create --draft --title "..." --body-file ... --base main --head agent/fix-42
 ```
 
-The workflow layer should own credentials and side effects (comments, draft PRs, check runs,
-merge queue), persist/restore the state directory or replace it with a GitHub-backed state store,
-and upload metrics artifacts. Keep model jobs free of repository write tokens and secrets, as the
-existing `free-model-draft.yml` does.
+Persist/restore the state directory or replace it with a GitHub-backed store, and upload the
+generated patch and metrics artifacts. Keep model jobs free of repository write tokens and secrets,
+as the existing `free-model-draft.yml` does.
 
 ## Roadmap
 
@@ -244,17 +286,19 @@ existing `free-model-draft.yml` does.
    `free-model-draft.yml`, review bot and CI-fix formatting path as production until this engine
    is wired in; preserve their guardrails (no shell for the model, restricted edit paths,
    comment-only guard, budgets, duplicate draft guard, usage report).
-2. **Shared state and queue (foundation done here).** Replace ad-hoc scheduler logic with a
-   queue store shared across workflows; the CLI state directory is the local reference
-   implementation. Next: a GitHub-backed store (labels/issues/runs/PRs) or artifact-backed lease
-   with compare-and-swap for multi-runner safety.
-3. **GitHub integration.** PR/check/comment posting with mention defusing, draft PR creation from
-   verified edits, duplicate guard, merge-queue handoff, and isolated per-task worktrees (also
-   needed for merge-conflict tasks that start from an uncommitted merge state).
-4. **Fission verifier wiring.** Map `semantic_regression`, `architecture_coverage`,
+2. **Isolated worktrees and GitHub adapter (done).** Per-task detached worktrees with patch
+   export and cleanup; `gh` adapter with compile-time read-only/read-write separation, mention
+   defusal, comment and draft-PR operations, and a fake-`gh` contract test suite.
+3. **Migrate existing review and CI auto-fix workflows (next P0).** Port the existing review and
+   CI-fix prompts/guard rules into engine configs and verify result-class/budget parity before
+   replacing the Fission `#2617`/`#2618` call sites with thin GitHub Actions callers.
+4. **Shared state and distributed queue (P1).** Replace the local single-writer state directory
+   with a GitHub-backed or compare-and-swap queue/lease store for multiple runners; add
+   repository-target configuration for organisation-wide Task Router use.
+5. **Fission verifier wiring (P1).** Map `semantic_regression`, `architecture_coverage`,
    `freshbench_analysis`, `knowledge_base_validation` and `crate_boundary` to real Fission commands
    and artifact schemas (`verify_gate.py`, FreshBench sweep summaries, invariants, DB validators)
    through verification profiles and structured task builders. FreshBench analysis should include
    repeat/variance statistics before calling a regression statistically meaningful.
-5. **Enable P1/P2 agents** according to measured value and keep model spend capped by the daily
+6. **Enable P1/P2 agents** according to measured value and keep model spend capped by the daily
    task budget and observed quota telemetry.

@@ -10,10 +10,16 @@ use fission_agents::core::policy::{
 };
 
 fn cli(args: &[String]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fission-agents"))
-        .args(args)
-        .output()
-        .expect("run fission-agents")
+    cli_env(args, &[])
+}
+
+fn cli_env(args: &[String], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fission-agents"));
+    command.args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("run fission-agents")
 }
 
 fn stdout(output: &Output) -> String {
@@ -337,4 +343,184 @@ fn run_command_returns_report_and_maps_failure_exit_codes() {
     let report: serde_json::Value = serde_json::from_slice(&failed.stdout).expect("report json");
     assert_eq!(report["outcome"], "RATE_LIMITED");
     assert_eq!(report["attempts"][0]["class"], "RATE_LIMITED");
+}
+
+#[test]
+fn run_with_isolated_worktree_saves_patch_and_leaves_main_clean() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_dir = temp.path().join("state");
+    let worktree_root = temp.path().join("worktrees");
+    let config = write_config(temp.path(), "printf 'fixed\\n' > notes.txt", true);
+    let repo = repo();
+    // A dirty main checkout is left untouched; the worktree starts from committed HEAD only.
+    std::fs::write(repo.path().join("dirty.txt"), "human work\n").expect("dirty main");
+
+    let output = cli(&[
+        arg("--config"),
+        arg(config.to_string_lossy()),
+        arg("--prompt-root"),
+        arg(env!("CARGO_MANIFEST_DIR")),
+        arg("--state-dir"),
+        arg(state_dir.to_string_lossy()),
+        arg("run"),
+        arg("--kind"),
+        arg("ci_repair"),
+        arg("--id"),
+        arg("task/1"),
+        arg("--title"),
+        arg("Repair in isolated worktree"),
+        arg("--repo"),
+        arg(repo.path().to_string_lossy()),
+        arg("--worktree-root"),
+        arg(worktree_root.to_string_lossy()),
+    ]);
+    let report = assert_success(&output);
+    let report: serde_json::Value = serde_json::from_str(&report).expect("report json");
+    assert_eq!(report["outcome"], "COMPLETED");
+    let diagnostics = stderr(&output);
+    assert!(diagnostics.contains("worktree:"));
+    assert!(diagnostics.contains("patch:"));
+
+    let patch_path = state_dir.join("patches").join("task-1.patch");
+    let patch = std::fs::read_to_string(&patch_path).expect("saved patch");
+    assert!(patch.contains("notes.txt"));
+    assert!(patch.contains("+fixed"));
+    assert!(!repo.path().join("notes.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("dirty.txt")).expect("dirty preserved"),
+        "human work\n"
+    );
+    let list = common::git(repo.path(), &["worktree", "list", "--porcelain"]);
+    assert_eq!(
+        list.lines().filter(|line| line.starts_with("worktree ")).count(),
+        1
+    );
+    assert_eq!(std::fs::read_dir(&worktree_root).expect("root").count(), 0);
+
+    // --keep-worktree leaves the isolated checkout registered for inspection.
+    let kept = cli(&[
+        arg("--config"),
+        arg(config.to_string_lossy()),
+        arg("--prompt-root"),
+        arg(env!("CARGO_MANIFEST_DIR")),
+        arg("--state-dir"),
+        arg(state_dir.to_string_lossy()),
+        arg("run"),
+        arg("--kind"),
+        arg("ci_repair"),
+        arg("--id"),
+        arg("task-2"),
+        arg("--title"),
+        arg("Repair and keep worktree"),
+        arg("--repo"),
+        arg(repo.path().to_string_lossy()),
+        arg("--worktree-root"),
+        arg(worktree_root.to_string_lossy()),
+        arg("--keep-worktree"),
+    ]);
+    let report = assert_success(&kept);
+    let report: serde_json::Value = serde_json::from_str(&report).expect("report json");
+    assert_eq!(report["outcome"], "COMPLETED");
+    assert!(stderr(&kept).contains("kept worktree:"));
+    assert_eq!(std::fs::read_dir(&worktree_root).expect("root").count(), 1);
+    let list = common::git(repo.path(), &["worktree", "list", "--porcelain"]);
+    assert_eq!(
+        list.lines().filter(|line| line.starts_with("worktree ")).count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn github_commands_use_separated_clients_with_fake_gh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let log = temp.path().join("gh.log");
+    let script = bin.join("gh");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+for arg in "$@"; do printf '<%s>' "$arg"; done >> '{log}'
+printf '\n' >> '{log}'
+case "$1 $2" in
+  "pr view") printf '%s' '{{"number":42,"title":"Repair engine","body":"Fixes #7","state":"OPEN","isDraft":false,"headRefName":"fix/pr","headRefOid":"abc123","baseRefName":"main","author":{{"login":"sjkim1127"}},"labels":[{{"name":"agent:free"}}],"mergeable":"MERGEABLE"}}' ;;
+  "issue comment") printf '%s' 'https://github.com/o/r/issues/5#issuecomment-1' ;;
+  "pr create") printf '%s' 'https://github.com/o/r/pull/9' ;;
+  *) echo "unexpected args: $*" >&2; exit 64 ;;
+esac
+"#,
+            log = log.display()
+        ),
+    )
+    .expect("write fake gh");
+    let mut permissions = std::fs::metadata(&script).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).expect("chmod");
+
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let envs = [("PATH", path.as_str())];
+
+    let viewed = cli_env(
+        &[
+            arg("github"),
+            arg("view-pr"),
+            arg("--repo"),
+            arg("o/r"),
+            arg("--number"),
+            arg("42"),
+        ],
+        &envs,
+    );
+    let pr: serde_json::Value = serde_json::from_str(&assert_success(&viewed)).expect("pr json");
+    assert_eq!(pr["title"], "Repair engine");
+    assert_eq!(pr["author"], "sjkim1127");
+    assert_eq!(pr["labels"][0], "agent:free");
+
+    let body_file = temp.path().join("body.txt");
+    std::fs::write(&body_file, "ping @team\n").expect("body");
+    let commented = cli_env(
+        &[
+            arg("github"),
+            arg("post-comment"),
+            arg("--repo"),
+            arg("o/r"),
+            arg("--target"),
+            arg("issue:5"),
+            arg("--body-file"),
+            arg(body_file.to_string_lossy()),
+        ],
+        &envs,
+    );
+    let comment: serde_json::Value = serde_json::from_str(&assert_success(&commented)).expect("comment json");
+    assert_eq!(comment["url"], "https://github.com/o/r/issues/5#issuecomment-1");
+
+    let created = cli_env(
+        &[
+            arg("github"),
+            arg("create-draft-pr"),
+            arg("--repo"),
+            arg("o/r"),
+            arg("--title"),
+            arg("Draft @team"),
+            arg("--body-file"),
+            arg(body_file.to_string_lossy()),
+            arg("--head"),
+            arg("agent/fix"),
+            arg("--base"),
+            arg("main"),
+        ],
+        &envs,
+    );
+    let created: serde_json::Value = serde_json::from_str(&assert_success(&created)).expect("created json");
+    assert_eq!(created["number"], 9);
+    assert_eq!(created["url"], "https://github.com/o/r/pull/9");
+
+    let logged = std::fs::read_to_string(&log).expect("gh log");
+    assert!(logged.contains("<pr><view><42><--repo><o/r>"));
+    assert!(logged.contains("<issue><comment><5><--body><ping @\u{200b}team\n><--repo><o/r>"));
+    assert!(logged.contains("<pr><create><--repo><o/r><--draft><--title><Draft @\u{200b}team>"));
 }
