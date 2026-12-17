@@ -158,9 +158,10 @@ impl PromptBuilder {
         prompt.push_str(guardrails.trim());
         prompt.push_str("\n\n## Repair round\n\n");
         prompt.push_str(
-            "The deterministic verification layer rejected the current working tree. Fix only the \
-             failures below, keep the task's edit policy, and do not invent results. If a failure \
-             cannot be fixed safely, revert the part of the change that caused it.\n\n",
+            "The deterministic verification layer or output-contract validator rejected the \
+             previous attempt. Fix only the failures below, keep the task's edit policy, and do not \
+             invent results. For an editing task, if a failure cannot be fixed safely, revert the \
+             part of the change that caused it.\n\n",
         );
         prompt.push_str("Verification diagnostics (truncated):\n\n```text\n");
         prompt.push_str(&truncate_chars(diagnostics.trim(), MAX_DIAGNOSTICS_CHARS));

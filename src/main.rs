@@ -5,9 +5,11 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 
 use fission_agents::agents::AgentRegistry;
+use fission_agents::contracts::patch::PatchArtifact;
+use fission_agents::contracts::review::{ReviewAnalysis, ReviewReport};
 use fission_agents::core::engine::{Engine, TaskReport};
 use fission_agents::core::model_router::ModelRouter;
-use fission_agents::core::policy::Config;
+use fission_agents::core::policy::{Config, OutputContract};
 use fission_agents::core::prompts::{PromptBuilder, PromptLibrary};
 use fission_agents::core::scheduler::{QueueCounts, QueueEntry, SchedulerState};
 use fission_agents::core::state::StateStore;
@@ -18,8 +20,10 @@ use fission_agents::error::{AgentError, Result};
 use fission_agents::integrations::github::{
     DraftPullRequest, GhCli, GitHubReader, GitHubTarget, GitHubWriter,
 };
-use fission_agents::integrations::worktree::{WorktreeManager, sanitize_task_id};
+use fission_agents::integrations::worktree::{Worktree, WorktreeManager, sanitize_task_id};
 use fission_agents::providers::ProviderRegistry;
+use fission_agents::tasks::ci::{CiFailure, CiTaskOptions, build_ci_repair_task};
+use fission_agents::tasks::pr::{PrTaskOptions, build_pr_task};
 
 #[derive(Parser)]
 #[command(
@@ -126,6 +130,110 @@ enum Command {
         #[command(subcommand)]
         command: GitHubCommand,
     },
+    /// Build task JSON from GitHub PR or CI failure inputs.
+    #[command(name = "task")]
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
+    /// Verify or describe verified patch artifacts.
+    #[command(name = "artifact")]
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactCommand,
+    },
+    /// Add a task from a JSON file produced by `task` commands.
+    #[command(name = "enqueue-task")]
+    EnqueueTask {
+        #[arg(long)]
+        task_file: PathBuf,
+    },
+    /// Execute a task from a JSON file immediately (isolated worktree supported).
+    #[command(name = "run-task")]
+    RunTask {
+        #[arg(long)]
+        task_file: PathBuf,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[command(flatten)]
+        worktree: WorktreeArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaskCommand {
+    /// Build a task from a PR fetched through the read-only GitHub adapter.
+    Pr {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        number: u64,
+        #[arg(long, default_value = "review")]
+        kind: String,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Include draft PRs instead of skipping them.
+        #[arg(long)]
+        allow_draft: bool,
+        /// Reject the task when the PR head no longer matches this SHA.
+        #[arg(long)]
+        expected_head_sha: Option<String>,
+    },
+    /// Build a CI repair task from a GitHub `workflow_run` or `check_run` event file.
+    CiEvent {
+        #[arg(long)]
+        event_name: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        event_file: PathBuf,
+        /// Optional failing log text fetched by the caller; bounded when embedded.
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long)]
+        priority: Option<u8>,
+        #[arg(long)]
+        expected_head_sha: Option<String>,
+        #[arg(long)]
+        expected_pr_number: Option<u64>,
+    },
+    /// Build a CI repair task directly from a `CiFailure` JSON file.
+    CiFailure {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        input_file: PathBuf,
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long)]
+        priority: Option<u8>,
+        #[arg(long)]
+        expected_head_sha: Option<String>,
+        #[arg(long)]
+        expected_pr_number: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ArtifactCommand {
+    /// Verify patch bytes and the current head SHA against a patch artifact.
+    CheckPatch {
+        #[arg(long)]
+        artifact_file: PathBuf,
+        #[arg(long)]
+        patch_file: PathBuf,
+        #[arg(long)]
+        head_sha: String,
+    },
+    /// Print Markdown provenance notes for a verified patch artifact.
+    DescribePatch {
+        #[arg(long)]
+        artifact_file: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -166,6 +274,13 @@ enum GitHubCommand {
         head: String,
         #[arg(long)]
         base: String,
+    },
+    /// Recheck the current PR head and post a structured review report (write client).
+    PublishReview {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        report_file: PathBuf,
     },
 }
 
@@ -487,6 +602,157 @@ fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
+        Command::Task { command } => match command {
+            TaskCommand::Pr {
+                repo,
+                number,
+                kind,
+                seed,
+                allow_draft,
+                expected_head_sha,
+            } => {
+                let kind = parse_kind(&kind)?;
+                let gh = GhCli::read_only();
+                let pr = gh.get_pull_request(&repo, number)?;
+                let task = build_pr_task(
+                    &repo,
+                    kind,
+                    &pr,
+                    &PrTaskOptions {
+                        seed,
+                        priority: None,
+                        allow_draft,
+                        expected_head_sha,
+                    },
+                )?;
+                println!("{}", pretty_json(&task)?);
+                Ok(0)
+            }
+            TaskCommand::CiEvent {
+                event_name,
+                repo,
+                event_file,
+                log_file,
+                seed,
+                priority,
+                expected_head_sha,
+                expected_pr_number,
+            } => {
+                let text = read_text_file(&event_file)?;
+                let event: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|source| AgentError::Json {
+                        path: event_file,
+                        source,
+                    })?;
+                let mut failure = CiFailure::from_event(&event_name, &repo, &event)?;
+                if let Some(log_file) = log_file {
+                    failure = failure.with_log(&read_text_file(&log_file)?);
+                }
+                let task = build_ci_repair_task(
+                    &repo,
+                    &failure,
+                    &CiTaskOptions {
+                        seed,
+                        priority,
+                        expected_head_sha,
+                        expected_pr_number,
+                    },
+                )?;
+                println!("{}", pretty_json(&task)?);
+                Ok(0)
+            }
+            TaskCommand::CiFailure {
+                repo,
+                input_file,
+                log_file,
+                seed,
+                priority,
+                expected_head_sha,
+                expected_pr_number,
+            } => {
+                let text = read_text_file(&input_file)?;
+                let mut failure: CiFailure =
+                    serde_json::from_str(&text).map_err(|source| AgentError::Json {
+                        path: input_file,
+                        source,
+                    })?;
+                if let Some(log_file) = log_file {
+                    failure = failure.with_log(&read_text_file(&log_file)?);
+                }
+                let task = build_ci_repair_task(
+                    &repo,
+                    &failure,
+                    &CiTaskOptions {
+                        seed,
+                        priority,
+                        expected_head_sha,
+                        expected_pr_number,
+                    },
+                )?;
+                println!("{}", pretty_json(&task)?);
+                Ok(0)
+            }
+        },
+        Command::Artifact { command } => match command {
+            ArtifactCommand::CheckPatch {
+                artifact_file,
+                patch_file,
+                head_sha,
+            } => {
+                let artifact = PatchArtifact::load(&artifact_file)?;
+                let patch = std::fs::read(&patch_file).map_err(|source| AgentError::Io {
+                    path: patch_file,
+                    source,
+                })?;
+                artifact.verify_patch(&patch, &head_sha)?;
+                println!(
+                    "{}",
+                    pretty_json(&serde_json::json!({
+                        "verified": true,
+                        "task_id": artifact.task_id,
+                        "kind": artifact.kind,
+                        "source_head_sha": artifact.source_head_sha,
+                        "patch_sha256": artifact.patch_sha256,
+                        "checks": artifact.checks.len(),
+                    }))?
+                );
+                Ok(0)
+            }
+            ArtifactCommand::DescribePatch { artifact_file } => {
+                let artifact = PatchArtifact::load(&artifact_file)?;
+                println!("{}", artifact.render_markdown());
+                Ok(0)
+            }
+        },
+        Command::EnqueueTask { task_file } => {
+            let task = load_task_file(&task_file)?;
+            let agent = config.agent(task.kind)?;
+            let now = clock.now();
+            let mut state = store.load_scheduler()?;
+            let result = state.enqueue(task, agent.priority, now)?;
+            if result == fission_agents::core::scheduler::EnqueueResult::Added {
+                store.save_scheduler(&state)?;
+            }
+            let label = match result {
+                fission_agents::core::scheduler::EnqueueResult::Added => "added",
+                fission_agents::core::scheduler::EnqueueResult::Duplicate => "duplicate",
+            };
+            println!("{label}");
+            Ok(0)
+        }
+        Command::RunTask {
+            task_file,
+            repo,
+            worktree,
+        } => {
+            let task = load_task_file(&task_file)?;
+            let engine = build_engine(&config, prompt_root.as_deref())?;
+            metrics_root(&store)?;
+            let report = execute_task(&engine, &store, &task, &repo, &worktree, &clock)?;
+            record_report(&store, &report)?;
+            print_report(&report)?;
+            Ok(report.exit_code())
+        }
         Command::GitHub { command } => match command {
             GitHubCommand::ViewPr { repo, number } => {
                 let gh = GhCli::read_only();
@@ -535,6 +801,29 @@ fn run(cli: Cli) -> Result<i32> {
                 println!("{}", pretty_json(&created)?);
                 Ok(0)
             }
+            GitHubCommand::PublishReview { repo, report_file } => {
+                let report = ReviewReport::load(&report_file)?;
+                if report.repo != repo {
+                    return Err(AgentError::Contract(format!(
+                        "review report repo `{}` does not match `{repo}`",
+                        report.repo
+                    )));
+                }
+                let gh = GhCli::read_write();
+                let pr = gh.get_pull_request(&repo, report.pr_number)?;
+                report.verify_pr_head(&pr)?;
+                let markdown = report.render_markdown();
+                let url = gh.post_comment(&repo, GitHubTarget::PullRequest(report.pr_number), &markdown)?;
+                println!(
+                    "{}",
+                    pretty_json(&serde_json::json!({
+                        "url": url,
+                        "pr_number": report.pr_number,
+                        "head_sha": report.head_sha,
+                    }))?
+                );
+                Ok(0)
+            }
         },
     }
 }
@@ -548,11 +837,21 @@ fn execute_task(
     clock: &dyn Clock,
 ) -> Result<TaskReport> {
     let mut router_state = store.load_router()?;
+    let agent = engine.config().agent(task.kind)?;
+    let review_json = agent.output_contract == OutputContract::ReviewJson;
+    if review_json {
+        let review_path = review_report_path(store, &task.id);
+        if review_path.exists() {
+            let _ = std::fs::remove_file(&review_path);
+        }
+    }
     match &worktree_args.worktree_root {
         None => {
             let result = engine.run_task(task, repo, &mut router_state, clock);
             let _ = store.save_router(&router_state);
-            result
+            let report = result?;
+            write_run_artifacts(store, task, &report, None, review_json, clock.now())?;
+            Ok(report)
         }
         Some(root) => {
             let manager = WorktreeManager::new(repo, root)?;
@@ -562,32 +861,18 @@ fn execute_task(
                 worktree.path().display(),
                 worktree.base_sha()
             );
-            let patch_path = store
-                .dir()
-                .join("patches")
-                .join(format!("{}.patch", sanitize_task_id(&task.id)));
-            if patch_path.exists() {
-                let _ = std::fs::remove_file(&patch_path);
+            let safe_id = sanitize_task_id(&task.id);
+            let patch_path = store.dir().join("patches").join(format!("{safe_id}.patch"));
+            let artifact_path = store.dir().join("patches").join(format!("{safe_id}.json"));
+            for path in [&patch_path, &artifact_path] {
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
             }
             let result = engine.run_task(task, worktree.path(), &mut router_state, clock);
             let _ = store.save_router(&router_state);
             let report = result?;
-            if report.outcome == Outcome::Completed {
-                let patch = worktree.staged_patch()?;
-                if !patch.is_empty() {
-                    if let Some(parent) = patch_path.parent() {
-                        std::fs::create_dir_all(parent).map_err(|source| AgentError::Io {
-                            path: parent.to_path_buf(),
-                            source,
-                        })?;
-                    }
-                    std::fs::write(&patch_path, patch).map_err(|source| AgentError::Io {
-                        path: patch_path.clone(),
-                        source,
-                    })?;
-                    eprintln!("patch: {}", patch_path.display());
-                }
-            }
+            write_run_artifacts(store, task, &report, Some(&worktree), review_json, clock.now())?;
             if worktree_args.keep_worktree {
                 let path = worktree.keep();
                 eprintln!("kept worktree: {}", path.display());
@@ -597,6 +882,71 @@ fn execute_task(
             Ok(report)
         }
     }
+}
+
+fn write_run_artifacts(
+    store: &StateStore,
+    task: &Task,
+    report: &TaskReport,
+    worktree: Option<&Worktree>,
+    review_json: bool,
+    created_at: u64,
+) -> Result<()> {
+    if review_json && report.outcome == Outcome::Completed {
+        let output = report.output.as_deref().ok_or_else(|| {
+            AgentError::Contract(
+                "accepted review response has no output for the review_json contract".to_owned(),
+            )
+        })?;
+        let analysis = ReviewAnalysis::parse_model_output(output)?;
+        let review = ReviewReport::from_task(task, analysis, created_at)?;
+        let path = review_report_path(store, &task.id);
+        review.save(&path)?;
+        eprintln!("review report: {}", path.display());
+    }
+    if let Some(worktree) = worktree
+        && report.outcome == Outcome::Completed
+    {
+        let patch = worktree.staged_patch()?;
+        if !patch.is_empty() {
+            let safe_id = sanitize_task_id(&task.id);
+            let directory = store.dir().join("patches");
+            std::fs::create_dir_all(&directory).map_err(|source| AgentError::Io {
+                path: directory.clone(),
+                source,
+            })?;
+            let patch_path = directory.join(format!("{safe_id}.patch"));
+            let artifact_path = directory.join(format!("{safe_id}.json"));
+            std::fs::write(&patch_path, &patch).map_err(|source| AgentError::Io {
+                path: patch_path.clone(),
+                source,
+            })?;
+            let artifact = PatchArtifact::from_report(task, report, worktree, patch.as_bytes(), created_at)?;
+            artifact.save(&artifact_path)?;
+            eprintln!("patch: {}", patch_path.display());
+            eprintln!("patch artifact: {}", artifact_path.display());
+        }
+    }
+    Ok(())
+}
+
+fn review_report_path(store: &StateStore, task_id: &str) -> PathBuf {
+    store
+        .dir()
+        .join("reviews")
+        .join(format!("{}.json", sanitize_task_id(task_id)))
+}
+
+fn load_task_file(path: &Path) -> Result<Task> {
+    let text = read_text_file(path)?;
+    let task: Task = serde_json::from_str(&text).map_err(|source| AgentError::Json {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if task.id.trim().is_empty() {
+        return Err(AgentError::State("task id must not be empty".to_owned()));
+    }
+    Ok(task)
 }
 
 fn read_text_file(path: &Path) -> Result<String> {

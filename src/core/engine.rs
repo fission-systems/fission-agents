@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use super::budget::{Budget, BudgetLimits};
 use super::model_router::{ModelRouter, RouterState};
-use super::policy::{AgentConfig, Config, VerificationProfile};
+use super::policy::{AgentConfig, Config, OutputContract, VerificationProfile};
 use super::prompts::PromptBuilder;
 use super::task::{Task, TaskKind};
 use super::telemetry::{AttemptRecord, FailureClass, Outcome, Stage, TaskMetrics, Usage};
 use super::time::Clock;
+use crate::contracts::review::ReviewAnalysis;
 use crate::error::{AgentError, Result};
 use crate::integrations::verification::{CheckResult, run_verification};
 use crate::integrations::workspace;
@@ -33,6 +34,10 @@ pub struct TaskReport {
     pub checks: Vec<CheckResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Accepted model text for structured-output tasks. Never included in telemetry or serialized
+    /// CLI reports; CLI writers persist structured artifacts separately.
+    #[serde(skip)]
+    pub output: Option<String>,
 }
 
 impl TaskReport {
@@ -117,6 +122,7 @@ impl<'a> Engine<'a> {
         let mut final_checks: Vec<CheckResult> = Vec::new();
         let mut tried: Vec<String> = Vec::new();
         let mut final_model: Option<String> = None;
+        let mut final_output: Option<String> = None;
         let outcome: Outcome;
         let mut error: Option<String> = None;
         let mut last_failure_class: Option<FailureClass> = None;
@@ -206,6 +212,7 @@ impl<'a> Engine<'a> {
                             NextAction::Accept => {
                                 self.router.record_success(router_state, &model.id);
                                 final_model = Some(model.id.clone());
+                                final_output = Some(response.text.clone());
                                 outcome = Outcome::Completed;
                                 error = None;
                                 break 'outer;
@@ -303,10 +310,11 @@ impl<'a> Engine<'a> {
             attempts,
             checks: final_checks,
             error,
+            output: final_output,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn handle_response(
         &self,
         task: &Task,
@@ -342,10 +350,19 @@ impl<'a> Engine<'a> {
                 if problems.is_empty() {
                     let verification = run_verification(profile, workspace_dir, Some(deadline), clock);
                     final_checks.clone_from(&verification.checks);
-                    if verification.passed {
-                        class = FailureClass::Ok;
-                        action = NextAction::Accept;
+                    let validation_failure = if verification.passed {
+                        validate_response_contract(agent.output_contract, response)
+                            .err()
+                            .map(|message| {
+                                (
+                                    format!("Output contract violation:\n{message}"),
+                                    format!("output contract failed: {message}"),
+                                )
+                            })
                     } else {
+                        Some((verification.diagnostics.clone(), "verification failed".to_owned()))
+                    };
+                    if let Some((diagnostics, summary)) = validation_failure {
                         class = FailureClass::VerificationFailed;
                         if repairs_for_model < agent.max_repair_rounds {
                             match budget.begin_repair() {
@@ -353,7 +370,7 @@ impl<'a> Engine<'a> {
                                     *prompt = self.prompts.build_repair(
                                         task,
                                         agent,
-                                        &verification.diagnostics,
+                                        &diagnostics,
                                         Some(&diff.render()),
                                     )?;
                                     action = NextAction::Repair;
@@ -364,11 +381,12 @@ impl<'a> Engine<'a> {
                                 }
                             }
                         } else {
-                            *error = Some(format!(
-                                "verification failed after {repairs_for_model} repair round(s)"
-                            ));
+                            *error = Some(format!("{summary} after {repairs_for_model} repair round(s)"));
                             action = NextAction::NextModel;
                         }
+                    } else {
+                        class = FailureClass::Ok;
+                        action = NextAction::Accept;
                     }
                 } else {
                     class = FailureClass::PolicyViolation;
@@ -391,7 +409,36 @@ impl<'a> Engine<'a> {
             let verification = run_verification(profile, workspace_dir, Some(deadline), clock);
             final_checks.clone_from(&verification.checks);
             if verification.passed {
-                action = NextAction::Accept;
+                match validate_response_contract(agent.output_contract, response) {
+                    Ok(()) => {
+                        action = NextAction::Accept;
+                    }
+                    Err(message) => {
+                        class = FailureClass::VerificationFailed;
+                        if repairs_for_model < agent.max_repair_rounds {
+                            match budget.begin_repair() {
+                                Ok(()) => {
+                                    *prompt = self.prompts.build_repair(
+                                        task,
+                                        agent,
+                                        &format!("Output contract violation:\n{message}"),
+                                        None,
+                                    )?;
+                                    action = NextAction::Repair;
+                                }
+                                Err(exhaustion) => {
+                                    *error = Some(exhaustion.to_string());
+                                    action = NextAction::Stop;
+                                }
+                            }
+                        } else {
+                            *error = Some(format!(
+                                "output contract failed after {repairs_for_model} repair round(s): {message}"
+                            ));
+                            action = NextAction::NextModel;
+                        }
+                    }
+                }
             } else {
                 class = FailureClass::VerificationFailed;
                 *error = Some("verification failed".to_owned());
@@ -436,6 +483,18 @@ fn outcome_from_last(class: Option<FailureClass>, tried_any: bool) -> Outcome {
             FailureClass::ModelUnavailable | FailureClass::Timeout | FailureClass::Other | FailureClass::Ok,
         )
         | None => Outcome::Failed,
+    }
+}
+
+fn validate_response_contract(
+    contract: OutputContract,
+    response: &ModelResponse,
+) -> std::result::Result<(), String> {
+    match contract {
+        OutputContract::None => Ok(()),
+        OutputContract::ReviewJson => ReviewAnalysis::parse_model_output(&response.text)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
     }
 }
 

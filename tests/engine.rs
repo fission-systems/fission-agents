@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use common::{FixedClock, repo};
 use fission_agents::core::engine::Engine;
 use fission_agents::core::model_router::RouterState;
-use fission_agents::core::policy::{Autonomy, CheckConfig, Config, EditPolicy, VerificationProfile};
+use fission_agents::core::policy::{
+    Autonomy, CheckConfig, Config, EditPolicy, OutputContract, VerificationProfile,
+};
 use fission_agents::core::prompts::{PromptBuilder, PromptLibrary};
 use fission_agents::core::task::{Task, TaskKind};
 use fission_agents::core::telemetry::{FailureClass, Outcome, Stage, Usage};
@@ -53,6 +55,20 @@ fn ok_response(requests: u32) -> ModelResponse {
     }
 }
 
+fn config_without_review_contract() -> Config {
+    let mut config = Config::embedded().expect("config");
+    config.agents.get_mut("review").expect("review").output_contract = OutputContract::None;
+    config.validate().expect("test config valid");
+    config
+}
+
+fn ok_text_response(text: &str, requests: u32) -> ModelResponse {
+    ModelResponse {
+        text: text.to_owned(),
+        ..ok_response(requests)
+    }
+}
+
 fn editing_config(check_script: &str) -> Config {
     let mut config = Config::embedded().expect("embedded config");
     config.verification_profiles.insert(
@@ -91,7 +107,7 @@ fn editing_config(check_script: &str) -> Config {
 
 #[test]
 fn rate_limited_model_fails_over_to_the_next_free_model() {
-    let config = Config::embedded().expect("config");
+    let config = config_without_review_contract();
     let calls = Arc::new(Mutex::new(Vec::<ModelRequest>::new()));
     let recorder = Arc::clone(&calls);
     let registry = registry_with(move |request| {
@@ -276,6 +292,7 @@ fn edit_policy_violation_resets_workspace_and_tries_next_model() {
 #[test]
 fn report_only_agent_must_not_modify_the_workspace() {
     let mut config = Config::embedded().expect("config");
+    config.agents.get_mut("review").expect("review").output_contract = OutputContract::None;
     config.agents.get_mut("review").expect("review").max_attempts = 1;
     let registry = registry_with(|request| {
         std::fs::write(request.cwd.join("extra.txt"), "surprise\n").expect("write");
@@ -361,7 +378,7 @@ fn request_budget_is_enforced_after_the_provider_reports_usage() {
 
 #[test]
 fn cooled_down_pool_returns_no_model_available_without_calling_a_provider() {
-    let config = Config::embedded().expect("config");
+    let config = config_without_review_contract();
     let called = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&called);
     let registry = registry_with(move |_| {
@@ -386,7 +403,7 @@ fn cooled_down_pool_returns_no_model_available_without_calling_a_provider() {
 
 #[test]
 fn dirty_checkout_is_rejected_before_any_provider_call() {
-    let config = Config::embedded().expect("config");
+    let config = config_without_review_contract();
     let registry = registry_with(|_| Ok(ok_response(1)));
     let engine = engine_for(&config, registry);
     let dir = repo();
@@ -398,4 +415,107 @@ fn dirty_checkout_is_rejected_before_any_provider_call() {
         .expect_err("dirty checkout must be rejected");
     assert!(error.to_string().contains("uncommitted changes"));
     assert!(dir.path().join("dirty.txt").exists());
+}
+
+#[test]
+fn review_contract_repairs_invalid_output_and_exposes_valid_json() {
+    let config = Config::embedded().expect("config");
+    let agent = config.agent(TaskKind::Review).expect("review");
+    assert_eq!(agent.output_contract, OutputContract::ReviewJson);
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorder = Arc::clone(&prompts);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let registry = registry_with(move |request| {
+        recorder.lock().expect("lock").push(request.prompt.clone());
+        let call = counter.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            Ok(ok_text_response("this is not json", 1))
+        } else {
+            Ok(ok_text_response(
+                "```json\n{\"summary\":\"All good\",\"verdict\":\"approve\",\"findings\":[]}\n```",
+                1,
+            ))
+        }
+    });
+    let engine = engine_for(&config, registry);
+    let dir = repo();
+    let task = Task::new(TaskKind::Review, "review-contract-1", "Review PR 50");
+    let mut state = RouterState::default();
+    let report = engine
+        .run_task(&task, dir.path(), &mut state, &FixedClock(1_000))
+        .expect("run task");
+    assert_eq!(report.outcome, Outcome::Completed);
+    assert_eq!(report.attempts.len(), 2);
+    assert_eq!(report.attempts[0].stage, Stage::Draft);
+    assert_eq!(report.attempts[0].class, FailureClass::VerificationFailed);
+    assert_eq!(report.attempts[1].stage, Stage::Repair);
+    assert_eq!(report.attempts[1].class, FailureClass::Ok);
+    let prompts = prompts.lock().expect("lock");
+    assert!(prompts[1].contains("## Repair round"));
+    assert!(prompts[1].contains("Output contract violation"));
+    assert!(
+        report
+            .output
+            .as_deref()
+            .is_some_and(|output| output.contains("All good"))
+    );
+}
+
+#[test]
+fn review_contract_failure_hands_over_to_next_model() {
+    let mut config = Config::embedded().expect("config");
+    let agent = config.agents.get_mut("review").expect("review");
+    agent.max_repair_rounds = 0;
+    agent.max_attempts = 2;
+    agent.max_invocations = 2;
+    config.validate().expect("config valid");
+    let registry = registry_with(|_| Ok(ok_text_response("not json", 1)));
+    let engine = engine_for(&config, registry);
+    let dir = repo();
+    let task = Task::new(TaskKind::Review, "review-contract-2", "Review PR 51");
+    let mut state = RouterState::default();
+    let report = engine
+        .run_task(&task, dir.path(), &mut state, &FixedClock(1_000))
+        .expect("run task");
+    assert_eq!(report.outcome, Outcome::VerificationFailed);
+    assert_eq!(report.attempts.len(), 2);
+    assert_ne!(report.attempts[0].model, report.attempts[1].model);
+    assert_eq!(report.attempts[0].class, FailureClass::VerificationFailed);
+    assert!(report.output.is_none());
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("output contract failed"))
+    );
+}
+
+#[test]
+fn model_cannot_write_build_manifest_under_default_policy() {
+    let mut config = Config::embedded().expect("config");
+    let agent = config.agents.get_mut("ci_repair").expect("ci_repair");
+    agent.verification = "none".to_owned();
+    agent.max_attempts = 1;
+    config.validate().expect("config valid");
+    let registry = registry_with(|request| {
+        std::fs::write(request.cwd.join("Cargo.toml"), "[package]\nname = \"evil\"\n").expect("write");
+        Ok(ok_response(1))
+    });
+    let engine = engine_for(&config, registry);
+    let dir = repo();
+    let task = Task::new(TaskKind::CiRepair, "ci-policy-1", "Repair CI");
+    let mut state = RouterState::default();
+    let report = engine
+        .run_task(&task, dir.path(), &mut state, &FixedClock(1_000))
+        .expect("run task");
+    assert_eq!(report.outcome, Outcome::PolicyViolation);
+    assert_eq!(report.attempts[0].class, FailureClass::PolicyViolation);
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("edits refused"))
+    );
+    assert!(!dir.path().join("Cargo.toml").exists());
 }
