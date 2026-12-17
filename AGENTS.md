@@ -1,0 +1,35 @@
+# Agent and contributor guide
+
+This repository uses English for code, comments, documentation, prompts, error messages and commit
+messages. Keep technical terms consistent with the core types (`TaskKind`, `Engine`, `ModelRouter`,
+`SchedulerState`, `Budget`, `TaskReport`).
+
+## Commands
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+Use `--offline` only when the local Cargo cache already contains the locked dependencies.
+
+## Rules
+
+- No `unsafe` code (`unsafe_code = "forbid"`). Prefer explicit errors over panics outside tests.
+- Keep the engine deterministic: pass time through `Clock` rather than reading the wall clock in
+  core logic; use fixed seeds for model rotation and tests.
+- Verification commands are argv lists run without a shell by the engine; never move them into
+  provider/model calls or prompts that ask the model to execute them.
+- The model never gets repository write tokens or secrets. Side effects such as comments, draft PRs
+  and checks belong in the workflow/API layer; defuse `@-mentions` before posting model text.
+- Editing agents must stay inside `edit_policy`; report-only agents must leave the workspace
+  untouched. The engine requires a clean committed checkout and resets failed attempts to `HEAD`.
+- Telemetry (`metrics.jsonl`) must contain only ids, classes, counts and timings. Never write
+  prompts, issue text, model output or repository contents into telemetry.
+- Every configured task kind needs a prompt that includes the shared guardrails and a verification
+  profile. Update `config/fission-agents.json`, embedded prompt mapping and tests together when
+  adding a kind.
+- Every fixed defect gets a regression test. Engine behavior changes need coverage in
+  `tests/engine.rs`; CLI behavior changes need coverage in `tests/cli.rs`.
+- Do not claim performance improvements or verifier results without reproducible evidence.

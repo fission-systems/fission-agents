@@ -1,0 +1,490 @@
+{
+  "version": 1,
+  "scheduler": {
+    "max_concurrent": 2,
+    "max_daily_tasks": 20,
+    "lease_seconds": 3600
+  },
+  "models": [
+    {
+      "id": "deepseek-v4.1-flash-free",
+      "provider": "opencode",
+      "tier": "preferred",
+      "enabled": true,
+      "weight": 3,
+      "rate_limit": {
+        "requests_per_window": 20,
+        "window_seconds": 60,
+        "cooldown_seconds": 900
+      }
+    },
+    {
+      "id": "hy4-flash-free",
+      "provider": "opencode",
+      "tier": "preferred",
+      "enabled": true,
+      "weight": 1,
+      "rate_limit": {
+        "requests_per_window": 20,
+        "window_seconds": 60,
+        "cooldown_seconds": 900
+      }
+    },
+    {
+      "id": "beam-free",
+      "provider": "opencode",
+      "tier": "preferred",
+      "enabled": true,
+      "weight": 1,
+      "rate_limit": {
+        "requests_per_window": 20,
+        "window_seconds": 60,
+        "cooldown_seconds": 900
+      }
+    }
+  ],
+  "providers": {
+    "opencode": {
+      "command": "opencode",
+      "args": ["run", "--format", "json", "--model", "{model}", "{prompt}"],
+      "env": {
+        "OPENCODE_DISABLE_AUTOUPDATE": "1"
+      },
+      "timeout_seconds": 720,
+      "prompt_via_stdin": false
+    },
+    "local": {
+      "command": "fission-local-model",
+      "args": ["--model", "{model}"],
+      "env": {},
+      "timeout_seconds": 720,
+      "prompt_via_stdin": true
+    }
+  },
+  "verification_profiles": {
+    "none": {
+      "fail_fast": true,
+      "checks": []
+    },
+    "whitespace": {
+      "fail_fast": true,
+      "checks": [
+        {
+          "name": "diff-whitespace",
+          "program": "git",
+          "args": ["diff", "--cached", "--check"],
+          "timeout_seconds": 120
+        }
+      ]
+    },
+    "rust-format": {
+      "fail_fast": true,
+      "checks": [
+        {
+          "name": "rustfmt",
+          "program": "cargo",
+          "args": ["fmt", "--all", "--", "--check"],
+          "timeout_seconds": 300
+        }
+      ]
+    },
+    "rust-lint": {
+      "fail_fast": true,
+      "checks": [
+        {
+          "name": "rustfmt",
+          "program": "cargo",
+          "args": ["fmt", "--all", "--", "--check"],
+          "timeout_seconds": 300
+        },
+        {
+          "name": "clippy",
+          "program": "cargo",
+          "args": ["clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
+          "timeout_seconds": 1800
+        }
+      ]
+    },
+    "rust-test": {
+      "fail_fast": true,
+      "checks": [
+        {
+          "name": "rustfmt",
+          "program": "cargo",
+          "args": ["fmt", "--all", "--", "--check"],
+          "timeout_seconds": 300
+        },
+        {
+          "name": "clippy",
+          "program": "cargo",
+          "args": ["clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
+          "timeout_seconds": 1800
+        },
+        {
+          "name": "nextest",
+          "program": "cargo",
+          "args": ["nextest", "run", "--locked", "--workspace"],
+          "timeout_seconds": 2400
+        },
+        {
+          "name": "doctests",
+          "program": "cargo",
+          "args": ["test", "--doc", "--locked", "--workspace"],
+          "timeout_seconds": 1200
+        }
+      ]
+    }
+  },
+  "agents": {
+    "review": {
+      "name": "Review Agent",
+      "prompt": "prompts/review.md",
+      "priority": 86,
+      "model_tier": "preferred",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1800,
+      "timeout_seconds": 720,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "ci_repair": {
+      "name": "CI Repair Agent",
+      "prompt": "prompts/ci-repair.md",
+      "priority": 95,
+      "model_tier": "preferred",
+      "max_attempts": 3,
+      "max_invocations": 5,
+      "max_repair_rounds": 2,
+      "max_llm_requests": 30,
+      "budget_seconds": 3600,
+      "timeout_seconds": 720,
+      "verification": "rust-lint",
+      "requires_edits": true,
+      "autonomy": "draft_pr",
+      "edit_policy": {
+        "allowed_paths": ["crates/*", "docs/*", "*.md"],
+        "forbidden_paths": [
+          ".github/*",
+          "scripts/*",
+          "xtask/*",
+          "utils/*",
+          "vendor/*",
+          ".cargo/*",
+          "*build.rs",
+          "Cargo.toml",
+          "*/Cargo.toml",
+          "Cargo.lock"
+        ],
+        "max_files": 12,
+        "max_changed_lines": 400
+      }
+    },
+    "regression": {
+      "name": "Regression Agent",
+      "prompt": "prompts/regression.md",
+      "priority": 88,
+      "model_tier": "preferred",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1800,
+      "timeout_seconds": 720,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "merge_conflict": {
+      "name": "Merge Conflict Agent",
+      "prompt": "prompts/merge-conflict.md",
+      "priority": 92,
+      "model_tier": "preferred",
+      "max_attempts": 3,
+      "max_invocations": 5,
+      "max_repair_rounds": 2,
+      "max_llm_requests": 30,
+      "budget_seconds": 3600,
+      "timeout_seconds": 720,
+      "verification": "rust-lint",
+      "requires_edits": true,
+      "autonomy": "draft_pr",
+      "edit_policy": {
+        "forbidden_paths": [
+          ".github/*",
+          "scripts/*",
+          "xtask/*",
+          "utils/*",
+          "vendor/*",
+          ".cargo/*",
+          "*build.rs"
+        ],
+        "max_files": 20,
+        "max_changed_lines": 800
+      }
+    },
+    "test_coverage": {
+      "name": "Test Coverage Agent",
+      "prompt": "prompts/test-coverage.md",
+      "priority": 84,
+      "model_tier": "preferred",
+      "max_attempts": 3,
+      "max_invocations": 5,
+      "max_repair_rounds": 2,
+      "max_llm_requests": 30,
+      "budget_seconds": 3600,
+      "timeout_seconds": 720,
+      "verification": "rust-test",
+      "requires_edits": true,
+      "autonomy": "draft_pr",
+      "edit_policy": {
+        "allowed_paths": ["crates/*", "tests/*"],
+        "forbidden_paths": [
+          ".github/*",
+          "scripts/*",
+          "xtask/*",
+          "utils/*",
+          "vendor/*",
+          ".cargo/*",
+          "*build.rs",
+          "Cargo.toml",
+          "*/Cargo.toml",
+          "Cargo.lock"
+        ],
+        "max_files": 12,
+        "max_changed_lines": 600
+      }
+    },
+    "benchmark": {
+      "name": "Benchmark Agent",
+      "prompt": "prompts/benchmark.md",
+      "priority": 70,
+      "model_tier": "standard",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1800,
+      "timeout_seconds": 720,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "architecture": {
+      "name": "Architecture Agent",
+      "prompt": "prompts/architecture.md",
+      "priority": 68,
+      "model_tier": "standard",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1800,
+      "timeout_seconds": 720,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "pr_classification": {
+      "name": "PR Classification Agent",
+      "prompt": "prompts/pr-classification.md",
+      "priority": 66,
+      "model_tier": "standard",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1200,
+      "timeout_seconds": 600,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "documentation": {
+      "name": "Documentation Agent",
+      "prompt": "prompts/documentation.md",
+      "priority": 64,
+      "model_tier": "standard",
+      "max_attempts": 3,
+      "max_invocations": 4,
+      "max_repair_rounds": 1,
+      "max_llm_requests": 24,
+      "budget_seconds": 2400,
+      "timeout_seconds": 720,
+      "verification": "whitespace",
+      "requires_edits": true,
+      "autonomy": "draft_pr",
+      "edit_policy": {
+        "allowed_paths": ["docs/*", "*.md", "crates/*.rs"],
+        "forbidden_paths": [".github/*", "scripts/*", "xtask/*", "utils/*", "vendor/*", ".cargo/*", "*build.rs"],
+        "max_files": 12,
+        "max_changed_lines": 400
+      }
+    },
+    "dependency_update": {
+      "name": "Dependency Update Agent",
+      "prompt": "prompts/dependency-update.md",
+      "priority": 62,
+      "model_tier": "standard",
+      "max_attempts": 3,
+      "max_invocations": 4,
+      "max_repair_rounds": 1,
+      "max_llm_requests": 24,
+      "budget_seconds": 3600,
+      "timeout_seconds": 720,
+      "verification": "rust-lint",
+      "requires_edits": true,
+      "autonomy": "draft_pr",
+      "edit_policy": {
+        "allowed_paths": ["Cargo.toml", "*/Cargo.toml", "Cargo.lock", "docs/*", "*.md"],
+        "forbidden_paths": [
+          ".github/*",
+          "scripts/*",
+          "xtask/*",
+          "utils/*",
+          "vendor/*",
+          ".cargo/*",
+          "*build.rs"
+        ],
+        "max_files": 12,
+        "max_changed_lines": 800
+      }
+    },
+    "issue_triage": {
+      "name": "Issue Triage Agent",
+      "prompt": "prompts/issue-triage.md",
+      "priority": 40,
+      "model_tier": "standard",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1200,
+      "timeout_seconds": 600,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "release": {
+      "name": "Release Agent",
+      "prompt": "prompts/release.md",
+      "priority": 35,
+      "model_tier": "standard",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1800,
+      "timeout_seconds": 720,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "dead_code": {
+      "name": "Dead Code Agent",
+      "prompt": "prompts/dead-code.md",
+      "priority": 30,
+      "model_tier": "standard",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1800,
+      "timeout_seconds": 720,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "semantic_regression": {
+      "name": "Semantic Regression Agent",
+      "prompt": "prompts/semantic-regression.md",
+      "priority": 90,
+      "model_tier": "preferred",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1800,
+      "timeout_seconds": 720,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "architecture_coverage": {
+      "name": "Architecture Coverage Agent",
+      "prompt": "prompts/architecture-coverage.md",
+      "priority": 82,
+      "model_tier": "preferred",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1800,
+      "timeout_seconds": 720,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "freshbench_analysis": {
+      "name": "FreshBench Analysis Agent",
+      "prompt": "prompts/freshbench-analysis.md",
+      "priority": 80,
+      "model_tier": "preferred",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1800,
+      "timeout_seconds": 720,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "knowledge_base_validation": {
+      "name": "Knowledge Base Validation Agent",
+      "prompt": "prompts/knowledge-base-validation.md",
+      "priority": 78,
+      "model_tier": "preferred",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1800,
+      "timeout_seconds": 720,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    },
+    "crate_boundary": {
+      "name": "Crate Boundary Agent",
+      "prompt": "prompts/crate-boundary.md",
+      "priority": 76,
+      "model_tier": "preferred",
+      "max_attempts": 2,
+      "max_invocations": 2,
+      "max_repair_rounds": 0,
+      "max_llm_requests": 12,
+      "budget_seconds": 1800,
+      "timeout_seconds": 720,
+      "verification": "none",
+      "requires_edits": false,
+      "autonomy": "report",
+      "edit_policy": {}
+    }
+  }
+}
