@@ -142,15 +142,16 @@
       "priority": 86,
       "model_tier": "preferred",
       "max_attempts": 2,
-      "max_invocations": 2,
-      "max_repair_rounds": 0,
-      "max_llm_requests": 12,
+      "max_invocations": 3,
+      "max_repair_rounds": 1,
+      "max_llm_requests": 16,
       "budget_seconds": 1800,
       "timeout_seconds": 720,
       "verification": "none",
       "requires_edits": false,
       "autonomy": "report",
-      "edit_policy": {}
+      "edit_policy": {},
+      "output_contract": "review_json"
     },
     "ci_repair": {
       "name": "CI Repair Agent",

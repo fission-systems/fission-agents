@@ -31,6 +31,8 @@ pub enum AgentError {
     Verification(String),
     #[error("GitHub error: {0}")]
     GitHub(String),
+    #[error("contract error: {0}")]
+    Contract(String),
 }
 
 pub type Result<T> = std::result::Result<T, AgentError>;

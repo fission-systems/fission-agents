@@ -16,7 +16,28 @@ Checklist:
    expectations are preserved; call out when a stronger verifier run is required.
 
 Output requirements:
-- List findings ordered by severity (`high`, `medium`, `low`), each with file path and line range,
-  the failure scenario, and a concrete suggested fix.
-- State explicitly when no actionable findings were found. Do not pad the review.
+- Return exactly one JSON object (raw or inside a single `json` fenced block) and no other prose.
+  The engine validates it against this schema and rejects extra fields:
+
+  {
+    "summary": "short overall assessment",
+    "verdict": "approve | comment | request_changes",
+    "findings": [
+      {
+        "severity": "high | medium | low",
+        "title": "concise finding title",
+        "file": "repository-relative/path.rs",
+        "line": 123,
+        "description": "failure scenario and evidence",
+        "suggestion": "concrete suggested fix"
+      }
+    ]
+  }
+
+- Use `approve` only when `findings` is empty. Use `request_changes` only with at least one
+  finding. Use `comment` for non-blocking notes; state that no actionable findings were found in
+  `summary` when that is the case.
+- `file` must be repository-relative with no `..`; use `line` (start line, optional) when known and
+  set `suggestion` to `null` only when no concrete fix can be suggested.
+- List findings ordered by severity (`high`, `medium`, `low`). Do not pad the review.
 - This is a report-only task: do not edit files.

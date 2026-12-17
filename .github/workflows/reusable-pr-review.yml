@@ -1,0 +1,158 @@
+name: Reusable PR review
+
+# Read-only model job + separate trusted publisher job.
+# Caller workflows pass the target repo, PR number and expected head SHA. The model job gets
+# only read credentials and runs in an isolated worktree; the publisher job rechecks the current
+# PR head against the saved structured report before posting. No write token reaches the model.
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: Target repository (owner/name)
+        required: true
+        type: string
+      pr_number:
+        description: Pull request number
+        required: true
+        type: string
+      head_sha:
+        description: Expected PR head SHA at trigger; stale heads are rejected
+        required: true
+        type: string
+      seed:
+        description: Model rotation seed (empty uses github.run_number)
+        required: false
+        default: ""
+        type: string
+      agent_ref:
+        description: fission-agents branch or tag to build
+        required: false
+        default: "main"
+        type: string
+    secrets:
+      READ_TOKEN:
+        description: Optional read-only GitHub token for PR lookup
+        required: false
+      WRITE_TOKEN:
+        description: Optional write token for the trusted publisher job
+        required: false
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  OPENCODE_VERSION: "1.19.5"
+
+jobs:
+  build:
+    name: Build fission-agents
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+      - name: Clone and build fission-agents
+        env:
+          AGENT_REF: ${{ inputs.agent_ref }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$AGENT_REF" \
+            https://github.com/fission-systems/fission-agents.git "$RUNNER_TEMP/tool"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/tool/Cargo.toml"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fission-agents-bin
+          path: ${{ runner.temp }}/tool/target/release/fission-agents
+          if-no-files-found: error
+          retention-days: 1
+
+  review:
+    name: Run review agent (read-only)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout target repository at the expected PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: fission-agents-bin
+          path: ${{ runner.temp }}/bin
+      - name: Make binary executable
+        run: chmod +x "$RUNNER_TEMP/bin/fission-agents"
+      - name: Build structured review task (read-only GitHub)
+        env:
+          GH_TOKEN: ${{ secrets.READ_TOKEN || github.token }}
+          REPO: ${{ inputs.repo }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          set -euo pipefail
+          SEED="${INPUT_SEED:-${GITHUB_RUN_NUMBER:-0}}"
+          "$RUNNER_TEMP/bin/fission-agents" task pr \
+            --repo "$REPO" --number "$PR_NUMBER" --kind review --seed "$SEED" \
+            --expected-head-sha "$HEAD_SHA" > "$RUNNER_TEMP/task.json"
+      - name: Install OpenCode
+        run: npm install --global --no-fund --no-audit "opencode-ai@$OPENCODE_VERSION"
+      - name: Run review agent in an isolated worktree
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/bin/fission-agents" --state-dir "$RUNNER_TEMP/agent-state" run-task \
+            --task-file "$RUNNER_TEMP/task.json" --repo "$GITHUB_WORKSPACE" \
+            --worktree-root "$RUNNER_TEMP/worktrees" --base "$HEAD_SHA" \
+            > "$RUNNER_TEMP/run-report.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fission-review-report
+          path: ${{ runner.temp }}/agent-state/reviews/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-review:
+    name: Publish verified review (write)
+    needs: [build, review]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: fission-agents-bin
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: fission-review-report
+          path: ${{ runner.temp }}/review
+      - name: Make binary executable
+        run: chmod +x "$RUNNER_TEMP/bin/fission-agents"
+      - name: Recheck PR head and publish
+        env:
+          GH_TOKEN: ${{ secrets.WRITE_TOKEN || github.token }}
+          REPO: ${{ inputs.repo }}
+        run: |
+          set -euo pipefail
+          REPORT="$(find "$RUNNER_TEMP/review" -name '*.json' -type f -print -quit)"
+          if [ -z "$REPORT" ]; then
+            echo "::error::no review report artifact found"
+            exit 1
+          fi
+          "$RUNNER_TEMP/bin/fission-agents" github publish-review \
+            --repo "$REPO" --report-file "$REPORT"

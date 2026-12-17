@@ -25,6 +25,10 @@
 | `core::budget` | Per-task accounting shared across failover and repairs | `Budget`, `BudgetLimits`, `Exhaustion` |
 | `core::engine` | Orchestrates route → budget → provider call → edit check → verification → repair/failover → report | `Engine`, `TaskReport` |
 | `core::prompts` | Loads agent prompt and shared guardrails from disk or embedded sources, builds task/repair prompts with bounded diagnostics | `PromptLibrary`, `PromptBuilder` |
+| `contracts::review` | Strict JSON output schema for review, provenance envelope, head-SHA recheck and Markdown rendering | `ReviewAnalysis`, `Finding`, `ReviewReport`, `Severity`, `ReviewVerdict` |
+| `contracts::patch` | Verified patch artifact binding patch digest/bytes, worktree base, source head SHA, model and passing checks | `PatchArtifact`, `sha256_hex` |
+| `tasks::pr` | Deterministic PR -> task builder with draft skip, expected-head check and head-bound task id | `PrTaskOptions`, `build_pr_task`, `build_pr_review_task` |
+| `tasks::ci` | `workflow_run`/`check_run` event or `CiFailure` parser and `ci_repair` task builder with bounded log excerpt | `CiFailure`, `CiTaskOptions`, `build_ci_repair_task` |
 | `core::telemetry` | Attempt records, failure classes, task metrics, UTC-day summaries and Markdown rendering | `FailureClass`, `Outcome`, `TaskMetrics`, `SummaryRow` |
 | `core::state` | Atomic JSON persistence in a state directory | `StateStore` |
 | `core::time` | Injectable `Clock` and UTC date helper | `Clock`, `SystemClock`, `utc_date` |
@@ -64,7 +68,12 @@
        diff summary, and invoke the same model again. Otherwise reset the workspace and try the
        next model.
    - For report-only agents, any working-tree change is a policy violation; unchanged tree runs the
-     profile (if any) and either completes or fails over.
+     profile (if any), validates the configured `output_contract` (for example `review_json`) and
+     either accepts, repairs, fails over or stops. Editing agents also validate any configured
+     output contract after verification passes. Contract failures behave like verification
+     failures: bounded repair diagnostics for the same model, then failover.
+   - On acceptance the engine keeps the accepted model text in the in-memory report output (never
+     in telemetry and never serialized in the CLI report) for structured artifact writers.
 5. Provider failures:
    - `RATE_LIMITED`, `MODEL_UNAVAILABLE`, `PROVIDER_UNAVAILABLE` and `TIMEOUT` update cooldown state
      (provider-wide for provider outages, using `Retry-After` when reported) and hand over to the
@@ -76,11 +85,19 @@
    push or open PRs itself.
 7. The CLI can wrap the engine in an isolated detached worktree (`--worktree-root DIR --base REF`)
    created under a root outside the repository. The source checkout is untouched (even if dirty),
-   accepted staged edits are exported to `<state-dir>/patches/<task-id>.patch`, and the worktree is
-   removed automatically unless `--keep-worktree` is set. Direct `--repo` runs still require a clean
-   checkout.
+   accepted staged edits are exported to `<state-dir>/patches/<task-id>.patch` together with a
+   `PatchArtifact` JSON (`<state-dir>/patches/<task-id>.json`) only when the run completed with
+   passing verification checks and the worktree base matches the task's expected head SHA. The
+   worktree is removed automatically unless `--keep-worktree` is set. Direct `--repo` runs still
+   require a clean checkout. Review-contract tasks instead write trusted-provenance
+   `ReviewReport` JSON under `<state-dir>/reviews/<task-id>.json`.
 8. Return a `TaskReport` with outcome, final model, attempts, check results and an error message.
    The caller persists router state and appends `report.metrics()` to telemetry.
+9. Reusable GitHub workflows wrap `task` builders, `run-task` and trusted publisher commands:
+   a read-only model job builds a task with expected head/PR checks, executes in an isolated
+   worktree and uploads a typed report or patch artifact; a separate write-token job rechecks the
+   live PR head (and, for patches, artifact digest/bytes) before commenting, applying/pushing or
+   opening a draft PR.
 
 ## Failure classes and exit codes
 
@@ -119,26 +136,37 @@ a compare-and-swap/GitHub-backed store, which is the next roadmap step.
   overrides and bounded timeouts.
 - **New agent:** add a `TaskKind` variant, a prompt file in `prompts/`, an agent entry and a
   verification profile in `config/fission-agents.json`, and add the prompt to the embedded map in
-  `core::prompts` (or run with `--prompt-root` pointing at the files).
+  `core::prompts` (or run with `--prompt-root` pointing at the files). Report-only agents that need
+  machine-readable output declare an `output_contract` and validate it in `contracts`.
+- **New event source:** add a deterministic builder under `src/tasks` that extracts trusted
+  metadata (repo, PR/run id, head SHA) and rejects unexpected/mismatched heads or PRs before
+  producing a `Task`; never ask a model to construct provenance fields.
+- **New trusted publisher:** consume a typed artifact (`ReviewReport` or `PatchArtifact`), recheck
+  the live head SHA (and patch digest for patches), then perform the side effect in a write-token
+  job with no model invocation.
 - **New verifier:** add a `verification_profiles` entry with argv-based checks; no engine change is
   required. Keep diagnostics concise enough for the existing 6,000-character prompt bound.
 - **GitHub access:** `GhCli<ReadOnly>` implements only `GitHubReader`; `GhCli<ReadWrite>` adds
   `GitHubWriter` for comment posting and draft-PR creation. Workflow jobs using a read-only token
   never construct a write client, and write-token jobs do not invoke models. Comment bodies and PR
   titles/bodies pass through `defuse_mentions` before `gh` is called. A compile-fail doctest guards
-  that a read-only client cannot call a write method.
+  that a read-only client cannot call a write method. Publishers call `verify_pr_head` /
+  `verify_patch` before any side effect; `github publish-review` and `artifact check-patch` expose
+  these checks to workflows.
 - **Isolated worktrees:** use `WorktreeManager::create(task_id, base)` for per-task checkouts;
   drop removes an unkept worktree, `remove()` prunes metadata, `keep()` disarms cleanup, and
   `staged_patch()` exports accepted edits. Worktree roots must be outside the repository.
 
 ## Testing strategy
 
-- Unit tests next to each module cover policy validation, budget exhaustion paths, queue
-  transitions/leases/caps, router rotation/cooldowns/windows, OpenCode event parsing and failure
-  classification, telemetry aggregation, prompt assembly/truncation, verification profiles, edit
-  policy globs, workspace reset, isolated worktree lifecycle/cleanup/patch export, and the GitHub
-  adapter against a fake `gh` executable (read operations, mention-defused comment/draft-PR
-  creation, failures, invalid JSON, plus a compile-fail doctest for read-only clients).
+- Unit tests next to each module cover policy validation (including output-contract validation),
+  budget exhaustion paths, queue transitions/leases/caps, router rotation/cooldowns/windows,
+  OpenCode event parsing and failure classification, telemetry aggregation, prompt
+  assembly/truncation, verification profiles, edit policy globs, workspace reset, isolated worktree
+  lifecycle/cleanup/patch export, PR/CI task builders, structured review schema/provenance and
+  patch artifact digest/head binding, and the GitHub adapter against a fake `gh` executable (read
+  operations, mention-defused comment/draft-PR creation, failures, invalid JSON, plus a
+  compile-fail doctest for read-only clients).
 - `tests/engine.rs` drives the full engine with a scripted fake provider and real temporary git
   repositories: failover on rate limits, repair rounds with diagnostics, repair exhaustion
   handover, no-change and policy-violation handling, report-only protection, invocation and
@@ -146,5 +174,6 @@ a compare-and-swap/GitHub-backed store, which is the next roadmap step.
 - `tests/cli.rs` exercises the compiled binary end to end with a temporary config, fake provider
   command, queue state and metrics: validate/list/route, enqueue idempotency, tick dry-run and real
   tick, report rendering, report-only run and failure exit-code mapping, isolated worktree run with
-  patch export and keep/cleanup behavior, and GitHub view/comment/draft-PR commands through a fake
-  `gh` on `PATH`.
+  patch export/artifact verification/keep/cleanup behavior, task builder commands and
+  `enqueue-task`, structured review report saving and stale-head publication rejection, and GitHub
+  view/comment/draft-PR commands through a fake `gh` on `PATH`.

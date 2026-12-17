@@ -31,6 +31,13 @@ Use `--offline` only when the local Cargo cache already contains the locked depe
   patches are the handoff artifact for the write job.
 - Telemetry (`metrics.jsonl`) must contain only ids, classes, counts and timings. Never write
   prompts, issue text, model output or repository contents into telemetry.
+- Task builders (`src/tasks`) take provenance from trusted GitHub inputs and must reject stale
+  expected head SHAs/PR numbers; never let model output set repo/PR/head metadata.
+- Output contracts (`contracts::review`) and patch artifacts (`contracts::patch`) must stay strict:
+  schema version, field limits, relative paths, head-SHA match, patch SHA-256/bytes and passing
+  checks. Publishers must call the contract verification before posting or applying anything.
+- Reusable workflows keep model jobs read-only and secret-free; only a separate write-token
+  publisher job may comment, push or open a draft PR, and it rechecks the live PR head first.
 - Every configured task kind needs a prompt that includes the shared guardrails and a verification
   profile. Update `config/fission-agents.json`, embedded prompt mapping and tests together when
   adding a kind.

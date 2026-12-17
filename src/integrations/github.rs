@@ -155,6 +155,8 @@ pub struct PullRequest {
     #[serde(default)]
     pub base_ref_name: String,
     #[serde(default)]
+    pub base_sha: String,
+    #[serde(default)]
     pub author: String,
     #[serde(default)]
     pub labels: Vec<String>,
@@ -307,7 +309,7 @@ impl<Access> GitHubReader for GhCli<Access> {
             "--repo".to_owned(),
             repo.to_owned(),
             "--json".to_owned(),
-            "number,title,body,state,isDraft,headRefName,headRefOid,baseRefName,author,labels,mergeable"
+            "number,title,body,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,author,labels,mergeable"
                 .to_owned(),
         ];
         let stdout = self.run_gh(&args)?;
@@ -410,6 +412,8 @@ struct RawPullRequest {
     head_sha: String,
     #[serde(rename = "baseRefName", default)]
     base_ref_name: String,
+    #[serde(rename = "baseRefOid", default)]
+    base_sha: String,
     #[serde(default)]
     author: Option<RawAuthor>,
     #[serde(default)]
@@ -429,6 +433,7 @@ impl From<RawPullRequest> for PullRequest {
             head_ref_name: raw.head_ref_name,
             head_sha: raw.head_sha,
             base_ref_name: raw.base_ref_name,
+            base_sha: raw.base_sha,
             author: raw.author.map_or_else(String::new, |author| author.login),
             labels: raw.labels.into_iter().map(|label| label.name).collect(),
             mergeable: raw.mergeable,

@@ -1,0 +1,218 @@
+name: Reusable CI repair
+
+# Read-only model job + separate trusted publisher job.
+# The model job builds a CI repair task from the caller's GitHub event, runs the engine in an
+# isolated worktree and uploads a verified patch artifact bound to the expected PR head SHA.
+# The publisher job rechecks the current PR head and patch digest, applies the patch and opens a
+# draft pull request. No write token reaches the model.
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: Target repository (owner/name)
+        required: true
+        type: string
+      pr_number:
+        description: Pull request number associated with the CI failure
+        required: true
+        type: string
+      head_sha:
+        description: Expected PR head SHA for the failure; stale heads are rejected
+        required: true
+        type: string
+      event_name:
+        description: GitHub event name (workflow_run or check_run)
+        required: false
+        default: "workflow_run"
+        type: string
+      seed:
+        description: Model rotation seed (empty uses github.run_number)
+        required: false
+        default: ""
+        type: string
+      agent_ref:
+        description: fission-agents branch or tag to build
+        required: false
+        default: "main"
+        type: string
+    secrets:
+      READ_TOKEN:
+        description: Optional read-only GitHub token for event/log lookup
+        required: false
+      WRITE_TOKEN:
+        description: Optional write token for the trusted publisher job
+        required: false
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  OPENCODE_VERSION: "1.19.5"
+
+jobs:
+  build:
+    name: Build fission-agents
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+      - name: Clone and build fission-agents
+        env:
+          AGENT_REF: ${{ inputs.agent_ref }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$AGENT_REF" \
+            https://github.com/fission-systems/fission-agents.git "$RUNNER_TEMP/tool"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/tool/Cargo.toml"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fission-agents-bin
+          path: ${{ runner.temp }}/tool/target/release/fission-agents
+          if-no-files-found: error
+          retention-days: 1
+
+  repair:
+    name: Run CI repair agent (read-only)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    steps:
+      - name: Checkout target repository at the expected PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: fission-agents-bin
+          path: ${{ runner.temp }}/bin
+      - name: Make binary executable
+        run: chmod +x "$RUNNER_TEMP/bin/fission-agents"
+      - name: Build CI repair task (read-only GitHub)
+        env:
+          GH_TOKEN: ${{ secrets.READ_TOKEN || github.token }}
+          REPO: ${{ inputs.repo }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          EVENT_NAME: ${{ inputs.event_name }}
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          set -euo pipefail
+          SEED="${INPUT_SEED:-${GITHUB_RUN_NUMBER:-0}}"
+          LOG_FILE="$RUNNER_TEMP/failure.log"
+          : > "$LOG_FILE"
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            RUN_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["workflow_run"]["id"])' "$GITHUB_EVENT_PATH")"
+            gh run view "$RUN_ID" --repo "$REPO" --log-failed > "$LOG_FILE" || true
+          fi
+          "$RUNNER_TEMP/bin/fission-agents" task ci-event \
+            --event-name "$EVENT_NAME" --repo "$REPO" --event-file "$GITHUB_EVENT_PATH" \
+            --log-file "$LOG_FILE" --seed "$SEED" \
+            --expected-head-sha "$HEAD_SHA" --expected-pr-number "$PR_NUMBER" \
+            > "$RUNNER_TEMP/task.json"
+      - name: Install OpenCode
+        run: npm install --global --no-fund --no-audit "opencode-ai@$OPENCODE_VERSION"
+      - name: Run CI repair agent in an isolated worktree
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/bin/fission-agents" --state-dir "$RUNNER_TEMP/agent-state" run-task \
+            --task-file "$RUNNER_TEMP/task.json" --repo "$GITHUB_WORKSPACE" \
+            --worktree-root "$RUNNER_TEMP/worktrees" --base "$HEAD_SHA" \
+            > "$RUNNER_TEMP/run-report.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fission-verified-patch
+          path: ${{ runner.temp }}/agent-state/patches/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-fix:
+    name: Publish verified fix as draft PR (write)
+    needs: [build, repair]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: fission-agents-bin
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: fission-verified-patch
+          path: ${{ runner.temp }}/patch
+      - name: Make binary executable
+        run: chmod +x "$RUNNER_TEMP/bin/fission-agents"
+      - name: Recheck current PR head and base against the artifact
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.WRITE_TOKEN || github.token }}
+          REPO: ${{ inputs.repo }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          ARTIFACT="$(find "$RUNNER_TEMP/patch" -name '*.json' -type f -print -quit)"
+          if [ -z "$ARTIFACT" ]; then
+            echo "::error::no patch artifact found"
+            exit 1
+          fi
+          PATCH="${ARTIFACT%.json}.patch"
+          if [ ! -f "$PATCH" ]; then
+            echo "::error::matching patch file not found"
+            exit 1
+          fi
+          CURRENT_HEAD="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq .headRefOid)"
+          BASE_REF="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json baseRefName --jq .baseRefName)"
+          "$RUNNER_TEMP/bin/fission-agents" artifact check-patch \
+            --artifact-file "$ARTIFACT" --patch-file "$PATCH" --head-sha "$CURRENT_HEAD"
+          {
+            echo "current_head=$CURRENT_HEAD"
+            echo "base_ref=$BASE_REF"
+            echo "artifact_file=$ARTIFACT"
+            echo "patch_file=$PATCH"
+          } >> "$GITHUB_OUTPUT"
+      - name: Checkout target repository at the verified PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ steps.check.outputs.current_head }}
+          token: ${{ secrets.WRITE_TOKEN || github.token }}
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Apply verified patch, push branch and open draft PR
+        env:
+          GH_TOKEN: ${{ secrets.WRITE_TOKEN || github.token }}
+          REPO: ${{ inputs.repo }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          BASE_REF: ${{ steps.check.outputs.base_ref }}
+          ARTIFACT_FILE: ${{ steps.check.outputs.artifact_file }}
+          PATCH_FILE: ${{ steps.check.outputs.patch_file }}
+        run: |
+          set -euo pipefail
+          BRANCH="agent/ci-repair-pr${PR_NUMBER}-run${GITHUB_RUN_ID}"
+          git config user.name "fission-agents[bot]"
+          git config user.email "fission-agents@users.noreply.github.com"
+          git apply --index "$PATCH_FILE"
+          git commit -m "fix: apply verified CI repair for PR #${PR_NUMBER}"
+          git push origin "HEAD:refs/heads/${BRANCH}"
+          "$RUNNER_TEMP/bin/fission-agents" artifact describe-patch \
+            --artifact-file "$ARTIFACT_FILE" > "$RUNNER_TEMP/patch-body.md"
+          "$RUNNER_TEMP/bin/fission-agents" github create-draft-pr \
+            --repo "$REPO" --title "CI repair for PR #${PR_NUMBER}" \
+            --body-file "$RUNNER_TEMP/patch-body.md" --head "$BRANCH" --base "$BASE_REF"

@@ -7,7 +7,9 @@
 //! - [`integrations`]: deterministic verification, git workspace safety and GitHub helpers.
 
 pub mod agents;
+pub mod contracts;
 pub mod core;
 pub mod error;
 pub mod integrations;
 pub mod providers;
+pub mod tasks;

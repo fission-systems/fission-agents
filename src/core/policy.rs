@@ -53,6 +53,23 @@ impl ModelTier {
     }
 }
 
+/// Optional output contract validated by the engine before a response is accepted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputContract {
+    #[default]
+    None,
+    /// Report-only responses must be a JSON object matching the structured review schema.
+    ReviewJson,
+}
+
+impl OutputContract {
+    #[must_use]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 /// How much autonomy an agent may take with its result.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -214,6 +231,9 @@ pub struct AgentConfig {
     pub autonomy: Autonomy,
     #[serde(default)]
     pub edit_policy: EditPolicy,
+    /// Optional structured output contract validated before accepting a response.
+    #[serde(default, skip_serializing_if = "OutputContract::is_none")]
+    pub output_contract: OutputContract,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +444,11 @@ impl Config {
                     agent.verification
                 )));
             }
+            if agent.output_contract == OutputContract::ReviewJson && agent.requires_edits {
+                return Err(AgentError::Config(format!(
+                    "agent `{key}` uses the `review_json` output contract but requires edits"
+                )));
+            }
             if let Some(max_files) = agent.edit_policy.max_files
                 && max_files == 0
             {
@@ -474,7 +499,7 @@ fn valid_model_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, ModelTier};
+    use super::{Config, ModelTier, OutputContract};
 
     #[test]
     fn embedded_config_is_valid_and_covers_every_kind() {
@@ -514,5 +539,16 @@ mod tests {
     fn tier_order_is_preferred_before_fallback() {
         assert!(ModelTier::Preferred.rank() < ModelTier::Standard.rank());
         assert!(ModelTier::Standard.rank() < ModelTier::Fallback.rank());
+    }
+
+    #[test]
+    fn rejects_review_contract_on_editing_agent() {
+        let mut config = Config::embedded().expect("embedded config");
+        config
+            .agents
+            .get_mut("ci_repair")
+            .expect("ci_repair")
+            .output_contract = OutputContract::ReviewJson;
+        assert!(config.validate().is_err());
     }
 }
